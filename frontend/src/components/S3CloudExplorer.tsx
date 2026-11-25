@@ -128,46 +128,59 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [zoomLevel, setZoomLevel] = useState(1);
   const [rotation, setRotation] = useState(0);
+  const [panPosition, setPanPosition] = useState({ x: 0, y: 0 });
+  const [isDragging, setIsDragging] = useState(false);
+  const [dragStart, setDragStart] = useState({ x: 0, y: 0 });
 
   // Exact inspection arrangement: Front -> Back -> Title -> Spine -> Edition -> Box A -> Box B
   const getShotRank = (filename: string): number => {
     const fn = filename.toLowerCase();
     // 1. Front (Front Cover)
-    if (fn.includes('front cover') || fn.includes('front_cover') || fn.includes('shot_3') || fn.includes('shot3') || fn.includes('3_front') || (fn.includes('front') && !fn.includes('matter'))) return 1;
+    if (fn.includes('front cover') || fn.includes('front_cover') || fn.includes('shot_3') || fn.includes('shot3') || /(?:^|[^0-9])3_front/i.test(fn) || (fn.includes('front') && !fn.includes('matter'))) return 1;
     // 2. Back (Back Cover)
-    if (fn.includes('back cover') || fn.includes('back_cover') || fn.includes('shot_7') || fn.includes('shot7') || fn.includes('7_back') || fn.includes('back')) return 2;
+    if (fn.includes('back cover') || fn.includes('back_cover') || fn.includes('shot_7') || fn.includes('shot7') || /(?:^|[^0-9])7_back/i.test(fn) || fn.includes('back')) return 2;
     // 3. Title (Title Page)
-    if (fn.includes('title page') || fn.includes('title_page') || fn.includes('shot_5') || fn.includes('shot5') || fn.includes('5_title') || fn.includes('title')) return 3;
+    if (fn.includes('title page') || fn.includes('title_page') || fn.includes('shot_5') || fn.includes('shot5') || /(?:^|[^0-9])5_title/i.test(fn) || fn.includes('title')) return 3;
     // 4. Spine
-    if (fn.includes('spine') || fn.includes('shot_4') || fn.includes('shot4') || fn.includes('4_spine')) return 4;
+    if (fn.includes('spine') || fn.includes('shot_4') || fn.includes('shot4') || /(?:^|[^0-9])4_spine/i.test(fn)) return 4;
     // 5. Edition (Edition Notice / Front Matter)
-    if (fn.includes('edition notice') || fn.includes('edition_notice') || fn.includes('front_matter') || fn.includes('front matter') || fn.includes('shot_6') || fn.includes('shot6') || fn.includes('6_edition') || fn.includes('edition')) return 5;
+    if (fn.includes('edition notice') || fn.includes('edition_notice') || fn.includes('front_matter') || fn.includes('front matter') || fn.includes('shot_6') || fn.includes('shot6') || /(?:^|[^0-9])6_edition/i.test(fn) || fn.includes('edition')) return 5;
+    // 7. Box B (Box B / Unbox) - checked before Box A
+    if (fn.includes('box b') || fn.includes('box_b') || fn.includes('shot_2') || fn.includes('shot2') || /(?:^|[^0-9])2_box/i.test(fn) || fn.includes('unbox')) return 7;
     // 6. Box A
-    if (fn.includes('box a') || fn.includes('box_a') || fn.includes('shot_1') || fn.includes('shot1') || fn.includes('1_box') || fn.endsWith('box.jpg') || fn.includes('_box.jpg')) return 6;
-    // 7. Box B (Box B / Unbox)
-    if (fn.includes('box b') || fn.includes('box_b') || fn.includes('shot_2') || fn.includes('shot2') || fn.includes('2_box') || fn.includes('unbox')) return 7;
+    if (fn.includes('box a') || fn.includes('box_a') || fn.includes('shot_1') || fn.includes('shot1') || /(?:^|[^0-9])1_box/i.test(fn) || fn.endsWith('box.jpg') || fn.includes('_box.jpg')) return 6;
     return 99;
   };
 
-  const getShotFriendlyName = (filename: string, idx: number) => {
-    const rank = getShotRank(filename);
-    switch (rank) {
-      case 1: return 'Front';
-      case 2: return 'Back';
-      case 3: return 'Title';
-      case 4: return 'Spine';
-      case 5: return 'Edition';
-      case 6: return 'Box A';
-      case 7: return 'Box B';
-      default: return `Shot ${idx + 1}`;
-    }
+  const getPartNumber = (filename: string) => {
+    const m = (filename || '').match(/_part\s*(\d+)/i) || (filename || '').match(/[_\-\s]p(\d+)[_\-\s\.]/i);
+    return m ? parseInt(m[1], 10) : null;
   };
 
-  // Filter only valid image proofs and strictly arrange them as: Front, Back, Title, Spine, Edition, Box A, Box B
+  const getShotFriendlyName = (filename: string, idx: number) => {
+    const part = getPartNumber(filename);
+    const rank = getShotRank(filename);
+    let name = '';
+    switch (rank) {
+      case 1: name = 'Front Cover'; break;
+      case 2: name = 'Back Cover'; break;
+      case 3: name = 'Title Page'; break;
+      case 4: name = 'Spine'; break;
+      case 5: name = 'Edition Notice'; break;
+      case 6: name = 'Box A'; break;
+      case 7: name = 'Box B'; break;
+      default: name = `Shot ${idx + 1}`; break;
+    }
+    if (part) {
+      return `Part ${part}: ${name}`;
+    }
+    return name;
+  };
+
+  // The backend already provides canonical, deduplicated shots for single books and all parts of multi-part sets
   const imageFiles = useMemo(() => {
     if (!inspectModalItem?.files) return [];
-    const imgs = inspectModalItem.files.filter(f => /\.(jpe?g|png|webp|gif|bmp)$/i.test(f.filename));
-    return [...imgs].sort((a, b) => getShotRank(a.filename) - getShotRank(b.filename));
+    return inspectModalItem.files.filter(f => /\.(jpe?g|png|webp|gif|bmp)$/i.test(f.filename));
   }, [inspectModalItem]);
 
   // Modal & Lightbox keyboard navigation (ArrowLeft / ArrowRight / Escape)
@@ -184,10 +197,12 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
           setLightboxIndex(prev => (prev !== null && prev > 0 ? prev - 1 : imageFiles.length - 1));
           setZoomLevel(1);
           setRotation(0);
+          setPanPosition({ x: 0, y: 0 });
         } else if (e.key === 'ArrowRight') {
           setLightboxIndex(prev => (prev !== null && prev < imageFiles.length - 1 ? prev + 1 : 0));
           setZoomLevel(1);
           setRotation(0);
+          setPanPosition({ x: 0, y: 0 });
         }
       }
     };
@@ -666,10 +681,12 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
                   <span>{stats.incompleteJournals.toLocaleString()}</span>
                 </div>
               )}
-              <div className="flex justify-between text-purple-600 dark:text-purple-400">
-                <span>Multi-Part Sets:</span>
-                <span className="font-bold">{stats.multiPartJournals.toLocaleString()}</span>
-              </div>
+              {stats.multiPartJournals > 0 && (
+                <div className="flex justify-between text-purple-600 dark:text-purple-400">
+                  <span>Multi-Part Sets:</span>
+                  <span className="font-bold">{stats.multiPartJournals.toLocaleString()}</span>
+                </div>
+              )}
               <div className="flex justify-between">
                 <span>Total Files on S3:</span>
                 <span className="font-bold text-slate-900 dark:text-white">{stats.totalObjects.toLocaleString()}</span>
@@ -728,16 +745,18 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
               >
                 Complete ({stats.completeJournals.toLocaleString()})
               </button>
-              <button
-                onClick={() => setActiveFilter('multipart')}
-                className={`px-3 py-1 rounded-lg transition-colors cursor-pointer ${
-                  activeFilter === 'multipart'
-                    ? 'bg-purple-600 text-white shadow-xs'
-                    : 'text-purple-700 dark:text-purple-400 hover:text-purple-900'
-                }`}
-              >
-                Multi-Part ({stats.multiPartJournals.toLocaleString()})
-              </button>
+              {stats.multiPartJournals > 0 && (
+                <button
+                  onClick={() => setActiveFilter('multipart')}
+                  className={`px-3 py-1 rounded-lg transition-colors cursor-pointer ${
+                    activeFilter === 'multipart'
+                      ? 'bg-purple-600 text-white shadow-xs'
+                      : 'text-purple-700 dark:text-purple-400 hover:text-purple-900'
+                  }`}
+                >
+                  Multi-Part ({stats.multiPartJournals.toLocaleString()})
+                </button>
+              )}
               <button
                 onClick={() => setActiveFilter('incomplete')}
                 className={`px-3 py-1 rounded-lg transition-colors cursor-pointer ${
@@ -825,13 +844,13 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
                         <td className="py-2.5 px-2 text-slate-600 dark:text-slate-400">{it.publicationYear || '-'}</td>
                         
                         {/* Parts */}
-                        <td className="py-2.5 px-2 font-bold">
+                        <td className="py-2.5 px-2 font-bold text-center">
                           {it.parts > 1 ? (
-                            <span className="px-1.5 py-0.5 rounded bg-purple-100 text-purple-800 dark:bg-purple-950 dark:text-purple-300 text-[10px]">
-                              {it.parts} Parts
+                            <span className="inline-block px-2 py-0.5 rounded-md text-[11px] font-black bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300 border border-blue-300 dark:border-blue-700 shadow-sm" title={`Genuine Multi-Part Book: ${it.parts} Parts`}>
+                              {it.parts}
                             </span>
                           ) : (
-                            <span className="text-slate-500">1</span>
+                            <span className="text-slate-500 font-semibold">1</span>
                           )}
                         </td>
 
@@ -882,7 +901,7 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
                           ) : (
                             <span className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-full text-[11px] font-extrabold bg-rose-100 text-rose-800 dark:bg-rose-950/80 dark:text-rose-300 border border-rose-300/60 dark:border-rose-800">
                               <AlertCircle className="w-3 h-3 text-rose-600 dark:text-rose-400" />
-                              <span>Incomplete ({it.fileCount}/{it.parts * 7})</span>
+                              <span>Incomplete ({it.fileCount}/{it.parts > 1 ? (2 + it.parts * 5) : 7})</span>
                             </span>
                           )}
                         </td>
@@ -962,8 +981,13 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
                 <h3 className="font-extrabold text-base text-slate-900 dark:text-white flex items-center space-x-2">
                   <FolderOpen className="w-5 h-5 text-amber-500" />
                   <span>S3 Proofs: {inspectModalItem.isbn}</span>
-                  <span className="text-xs px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold">
-                    100% Verified
+                  {inspectModalItem.parts > 1 && (
+                    <span className="text-xs px-2.5 py-0.5 rounded-full bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300 font-bold border border-blue-200 dark:border-blue-800">
+                      Parts: {inspectModalItem.parts}
+                    </span>
+                  )}
+                  <span className={`text-xs px-2.5 py-0.5 rounded-full font-bold ${inspectModalItem.allImagesComplete ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300' : 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300'}`}>
+                    {inspectModalItem.allImagesComplete ? 'Ok For Scanning' : 'Incomplete'}
                   </span>
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
@@ -1059,6 +1083,7 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
           setLightboxIndex(prev => (prev !== null && prev > 0 ? prev - 1 : imageFiles.length - 1));
           setZoomLevel(1);
           setRotation(0);
+          setPanPosition({ x: 0, y: 0 });
         };
 
         const handleNext = (e: React.MouseEvent) => {
@@ -1066,6 +1091,42 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
           setLightboxIndex(prev => (prev !== null && prev < imageFiles.length - 1 ? prev + 1 : 0));
           setZoomLevel(1);
           setRotation(0);
+          setPanPosition({ x: 0, y: 0 });
+        };
+
+        const handleWheel = (e: React.WheelEvent) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const zoomFactor = e.deltaY < 0 ? 1.15 : 0.85;
+          setZoomLevel(prev => {
+            const next = Math.max(0.5, Math.min(6, prev * zoomFactor));
+            if (next <= 1) {
+              setPanPosition({ x: 0, y: 0 });
+            }
+            return Number(next.toFixed(2));
+          });
+        };
+
+        const handleMouseDown = (e: React.MouseEvent) => {
+          if (zoomLevel > 1) {
+            e.preventDefault();
+            setIsDragging(true);
+            setDragStart({ x: e.clientX - panPosition.x, y: e.clientY - panPosition.y });
+          }
+        };
+
+        const handleMouseMove = (e: React.MouseEvent) => {
+          if (isDragging && zoomLevel > 1) {
+            e.preventDefault();
+            setPanPosition({
+              x: e.clientX - dragStart.x,
+              y: e.clientY - dragStart.y
+            });
+          }
+        };
+
+        const handleMouseUp = () => {
+          setIsDragging(false);
         };
 
         const handleDownload = (e: React.MouseEvent) => {
@@ -1097,24 +1158,29 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
                 </span>
               </div>
 
-              {/* Action Buttons */}
+              {/* Action Buttons: Zoom & Inspection Controls */}
               <div className="flex items-center space-x-2">
-                <button
-                  onClick={() => setZoomLevel(z => Math.min(3.5, z + 0.25))}
-                  className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white cursor-pointer transition-colors"
-                  title="Zoom In (+)"
+                {/* Zoom Level Indicator & Guide */}
+                <div 
+                  className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-white/10 border border-white/15 text-slate-200"
+                  title="Scroll mouse wheel over image to zoom in / out"
                 >
-                  <ZoomIn className="w-5 h-5" />
-                </button>
+                  <span className="text-xs font-mono font-bold">{Math.round(zoomLevel * 100)}%</span>
+                  <span className="text-[10px] text-slate-400 font-medium hidden sm:inline">• Scroll to Zoom</span>
+                </div>
+
+                {zoomLevel !== 1 && (
+                  <button
+                    onClick={() => { setZoomLevel(1); setPanPosition({ x: 0, y: 0 }); }}
+                    className="px-2.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-semibold text-slate-200 border border-white/15 transition-colors cursor-pointer"
+                    title="Reset Zoom to 100% (Fit)"
+                  >
+                    Fit
+                  </button>
+                )}
+
                 <button
-                  onClick={() => setZoomLevel(z => Math.max(0.5, z - 0.25))}
-                  className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white cursor-pointer transition-colors"
-                  title="Zoom Out (-)"
-                >
-                  <ZoomOut className="w-5 h-5" />
-                </button>
-                <button
-                  onClick={() => { setZoomLevel(1); setRotation(0); }}
+                  onClick={() => { setZoomLevel(1); setRotation(0); setPanPosition({ x: 0, y: 0 }); }}
                   className="p-2 rounded-xl bg-white/10 hover:bg-white/20 text-white cursor-pointer transition-colors"
                   title="Reset Zoom & Rotation"
                 >
@@ -1144,8 +1210,16 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
               </div>
             </div>
 
-            {/* Central Stage with Next/Previous Buttons */}
-            <div className="relative flex-1 w-full flex items-center justify-center overflow-hidden my-2" onClick={e => e.stopPropagation()}>
+            {/* Central Stage with Next/Previous Buttons & Wheel Zoom Stage */}
+            <div 
+              className="relative flex-1 w-full flex items-center justify-center overflow-hidden my-2 cursor-default select-none"
+              onClick={e => e.stopPropagation()}
+              onWheel={handleWheel}
+              onMouseDown={handleMouseDown}
+              onMouseMove={handleMouseMove}
+              onMouseUp={handleMouseUp}
+              onMouseLeave={handleMouseUp}
+            >
               {/* Prev Button */}
               {imageFiles.length > 1 && (
                 <button
@@ -1157,15 +1231,21 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
                 </button>
               )}
 
-              {/* Main Image */}
+              {/* Main Image with Scroll Zoom & Drag Pan */}
               <img
                 src={activeProxyUrl}
                 alt={activeFile.filename}
+                draggable={false}
                 style={{
-                  transform: `scale(${zoomLevel}) rotate(${rotation}deg)`,
-                  transition: 'transform 0.15s ease-out'
+                  transform: `translate(${panPosition.x}px, ${panPosition.y}px) scale(${zoomLevel}) rotate(${rotation}deg)`,
+                  transformOrigin: 'center center',
+                  transition: isDragging ? 'none' : 'transform 0.12s ease-out'
                 }}
-                className="max-h-[80vh] max-w-[85vw] object-contain rounded-xl shadow-2xl cursor-grab active:cursor-grabbing"
+                className={`max-h-[80vh] max-w-[85vw] object-contain rounded-xl shadow-2xl ${
+                  zoomLevel > 1 
+                    ? (isDragging ? 'cursor-grabbing' : 'cursor-grab') 
+                    : 'cursor-default'
+                }`}
               />
 
               {/* Next Button */}
@@ -1193,6 +1273,7 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
                       setLightboxIndex(idx);
                       setZoomLevel(1);
                       setRotation(0);
+                      setPanPosition({ x: 0, y: 0 });
                     }}
                     className={`h-12 w-12 sm:h-14 sm:w-14 rounded-xl overflow-hidden border-2 transition-all cursor-pointer shrink-0 relative ${
                       isActive 

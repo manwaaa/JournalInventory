@@ -68,7 +68,58 @@ export const ReviewCard: React.FC<ReviewCardProps> = ({
   const [copied, setCopied] = useState(false);
   const [copiedS3, setCopiedS3] = useState(false);
   const [selectedPreview, setSelectedPreview] = useState<string | null>(null);
+  const [previewZoom, setPreviewZoom] = useState(1);
+  const [previewPan, setPreviewPan] = useState({ x: 0, y: 0 });
+  const [isPreviewDragging, setIsPreviewDragging] = useState(false);
+  const [previewDragStart, setPreviewDragStart] = useState({ x: 0, y: 0 });
   const [showBooksList, setShowBooksList] = useState(false);
+
+  React.useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && selectedPreview) {
+        setSelectedPreview(null);
+        setPreviewZoom(1);
+        setPreviewPan({ x: 0, y: 0 });
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [selectedPreview]);
+
+  const handlePreviewWheel = (e: React.WheelEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const zoomFactor = e.deltaY < 0 ? 1.15 : 0.85;
+    setPreviewZoom(prev => {
+      const next = Math.max(0.5, Math.min(6, prev * zoomFactor));
+      if (next <= 1) {
+        setPreviewPan({ x: 0, y: 0 });
+      }
+      return Number(next.toFixed(2));
+    });
+  };
+
+  const handlePreviewMouseDown = (e: React.MouseEvent) => {
+    if (previewZoom > 1) {
+      e.preventDefault();
+      setIsPreviewDragging(true);
+      setPreviewDragStart({ x: e.clientX - previewPan.x, y: e.clientY - previewPan.y });
+    }
+  };
+
+  const handlePreviewMouseMove = (e: React.MouseEvent) => {
+    if (isPreviewDragging && previewZoom > 1) {
+      e.preventDefault();
+      setPreviewPan({
+        x: e.clientX - previewDragStart.x,
+        y: e.clientY - previewDragStart.y
+      });
+    }
+  };
+
+  const handlePreviewMouseUp = () => {
+    setIsPreviewDragging(false);
+  };
 
   // Count captured shots
   let shotsCount = 0;
@@ -418,7 +469,11 @@ export const ReviewCard: React.FC<ReviewCardProps> = ({
                       src={shotInfo?.previewDataUrl?.startsWith('/proofs') ? shotInfo.previewDataUrl : (shotInfo?.previewDataUrl || `/proofs/${encodeURIComponent(isbn)}/${encodeURIComponent(shotInfo?.filename || '')}?t=${Date.now()}`)}
                       alt={def.label}
                       className={`w-full h-full object-cover cursor-pointer transition-all ${isCurrentlyRetaking ? 'opacity-75 contrast-125' : 'hover:opacity-90'}`}
-                      onClick={() => setSelectedPreview(shotInfo?.previewDataUrl || `/proofs/${encodeURIComponent(isbn)}/${encodeURIComponent(shotInfo?.filename || '')}`)}
+                      onClick={() => {
+                        setSelectedPreview(shotInfo?.previewDataUrl || `/proofs/${encodeURIComponent(isbn)}/${encodeURIComponent(shotInfo?.filename || '')}`);
+                        setPreviewZoom(1);
+                        setPreviewPan({ x: 0, y: 0 });
+                      }}
                     />
                     {isCurrentlyRetaking && (
                       <>
@@ -525,17 +580,76 @@ export const ReviewCard: React.FC<ReviewCardProps> = ({
       {/* High-Res Fullscreen Modal Preview */}
       {selectedPreview && createPortal(
         <div
-          className="fixed inset-0 z-[99999] bg-black/95 flex items-center justify-center p-4 backdrop-blur-sm cursor-pointer animate-fade-in select-none"
-          onClick={() => setSelectedPreview(null)}
+          className="fixed inset-0 z-[99999] bg-black/95 flex flex-col items-center justify-between p-4 backdrop-blur-sm select-none animate-fade-in"
+          onClick={() => {
+            setSelectedPreview(null);
+            setPreviewZoom(1);
+            setPreviewPan({ x: 0, y: 0 });
+          }}
         >
-          <div className="relative max-w-5xl max-h-[90vh] flex flex-col items-center">
+          {/* Top Controls Bar */}
+          <div className="w-full max-w-5xl flex items-center justify-between text-white z-20" onClick={e => e.stopPropagation()}>
+            <div className="flex items-center space-x-2">
+              <span className="text-sm font-bold">Image Preview</span>
+              <span className="text-xs text-slate-400 font-mono">({isbn})</span>
+            </div>
+            <div className="flex items-center space-x-2">
+              <div 
+                className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-white/10 border border-white/15 text-slate-200"
+                title="Scroll mouse wheel over image to zoom in / out"
+              >
+                <span className="text-xs font-mono font-bold">{Math.round(previewZoom * 100)}%</span>
+                <span className="text-[10px] text-slate-400 font-medium hidden sm:inline">• Scroll to Zoom</span>
+              </div>
+              {previewZoom !== 1 && (
+                <button
+                  onClick={() => { setPreviewZoom(1); setPreviewPan({ x: 0, y: 0 }); }}
+                  className="px-2.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-semibold text-slate-200 border border-white/15 transition-colors cursor-pointer"
+                  title="Reset Zoom to 100% (Fit)"
+                >
+                  Fit
+                </button>
+              )}
+              <button
+                onClick={() => {
+                  setSelectedPreview(null);
+                  setPreviewZoom(1);
+                  setPreviewPan({ x: 0, y: 0 });
+                }}
+                className="p-2 rounded-xl bg-red-600/80 hover:bg-red-500 text-white font-bold transition-colors cursor-pointer"
+                title="Close (Esc)"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          {/* Central Image Stage with Wheel Zoom & Pan */}
+          <div
+            className="flex-1 w-full flex items-center justify-center overflow-hidden cursor-default select-none my-2"
+            onClick={e => e.stopPropagation()}
+            onWheel={handlePreviewWheel}
+            onMouseDown={handlePreviewMouseDown}
+            onMouseMove={handlePreviewMouseMove}
+            onMouseUp={handlePreviewMouseUp}
+            onMouseLeave={handlePreviewMouseUp}
+          >
             <img
               src={selectedPreview}
               alt="Verification Full View"
-              className="max-h-[85vh] max-w-full rounded-xl object-contain shadow-2xl border border-white/20"
+              draggable={false}
+              style={{
+                transform: `translate(${previewPan.x}px, ${previewPan.y}px) scale(${previewZoom})`,
+                transformOrigin: 'center center',
+                transition: isPreviewDragging ? 'none' : 'transform 0.12s ease-out'
+              }}
+              className={`max-h-[82vh] max-w-[88vw] rounded-xl object-contain shadow-2xl border border-white/20 select-none ${
+                previewZoom > 1 ? (isPreviewDragging ? 'cursor-grabbing' : 'cursor-grab') : 'cursor-default'
+              }`}
             />
-            <p className="text-white/80 text-xs mt-2 font-medium">Click anywhere or press Esc to close preview</p>
           </div>
+
+          <p className="text-white/60 text-[11px] font-medium z-10">Click anywhere outside or press Esc to close preview</p>
         </div>,
         document.body
       )}

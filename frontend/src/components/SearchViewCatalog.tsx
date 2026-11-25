@@ -21,7 +21,6 @@ import {
   Check,
   ExternalLink,
   ZoomIn,
-  ZoomOut,
   RotateCw,
   ChevronLeft,
   ChevronRight as ChevronRightIcon,
@@ -128,6 +127,9 @@ export const SearchViewCatalog: React.FC<SearchViewCatalogProps> = ({
     zoomLevel: number;
     rotation: number;
   } | null>(null);
+  const [panPosition, setPanPosition] = useState({ x: 0, y: 0 });
+  const [isDragging, setIsDragging] = useState(false);
+  const [dragStart, setDragStart] = useState({ x: 0, y: 0 });
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -147,6 +149,7 @@ export const SearchViewCatalog: React.FC<SearchViewCatalogProps> = ({
             rotation: 0
           };
         });
+        setPanPosition({ x: 0, y: 0 });
       } else if (e.key === 'ArrowRight') {
         setLightboxData(prev => {
           if (!prev) return null;
@@ -159,6 +162,7 @@ export const SearchViewCatalog: React.FC<SearchViewCatalogProps> = ({
             rotation: 0
           };
         });
+        setPanPosition({ x: 0, y: 0 });
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -1092,6 +1096,7 @@ export const SearchViewCatalog: React.FC<SearchViewCatalogProps> = ({
                                                         zoomLevel: 1,
                                                         rotation: 0
                                                       });
+                                                      setPanPosition({ x: 0, y: 0 });
                                                     }
                                                   }}
                                                   title={`Shot ${s}: ${SHOT_DEFINITIONS[s - 1]?.label || 'Shot ' + s} (Click to inspect full size)`}
@@ -1297,6 +1302,7 @@ export const SearchViewCatalog: React.FC<SearchViewCatalogProps> = ({
                       zoomLevel: 1,
                       rotation: 0
                     });
+                    setPanPosition({ x: 0, y: 0 });
                   }}
                   className="px-3 py-1.5 rounded-xl bg-brand-50 hover:bg-brand-100 text-brand-700 border border-brand-200 text-xs font-bold flex items-center space-x-1.5 transition-colors cursor-pointer"
                   title="Open full-screen Lightbox starting at Shot 1"
@@ -1394,6 +1400,7 @@ export const SearchViewCatalog: React.FC<SearchViewCatalogProps> = ({
                             zoomLevel: 1,
                             rotation: 0
                           });
+                          setPanPosition({ x: 0, y: 0 });
                         }
                       }}
                     >
@@ -1429,6 +1436,7 @@ export const SearchViewCatalog: React.FC<SearchViewCatalogProps> = ({
                             zoomLevel: 1,
                             rotation: 0
                           });
+                          setPanPosition({ x: 0, y: 0 });
                         }}
                         className="mt-2 w-full py-1 text-[11px] font-bold text-brand-700 bg-white hover:bg-brand-50 rounded-lg border border-brand-200 transition-colors flex items-center justify-center space-x-1 cursor-pointer"
                       >
@@ -1483,6 +1491,7 @@ export const SearchViewCatalog: React.FC<SearchViewCatalogProps> = ({
           const currIdx = order.indexOf(lightboxData.currentShotNumber);
           const prevIdx = currIdx > 0 ? currIdx - 1 : order.length - 1;
           setLightboxData(prev => prev ? { ...prev, currentShotNumber: order[prevIdx], zoomLevel: 1, rotation: 0 } : null);
+          setPanPosition({ x: 0, y: 0 });
         };
 
         const handleNext = (e: React.MouseEvent) => {
@@ -1491,21 +1500,49 @@ export const SearchViewCatalog: React.FC<SearchViewCatalogProps> = ({
           const currIdx = order.indexOf(lightboxData.currentShotNumber);
           const nextIdx = currIdx < order.length - 1 ? currIdx + 1 : 0;
           setLightboxData(prev => prev ? { ...prev, currentShotNumber: order[nextIdx], zoomLevel: 1, rotation: 0 } : null);
+          setPanPosition({ x: 0, y: 0 });
         };
 
-        const handleZoomIn = (e: React.MouseEvent) => {
+        const handleWheel = (e: React.WheelEvent) => {
+          e.preventDefault();
           e.stopPropagation();
-          setLightboxData(prev => prev ? { ...prev, zoomLevel: Math.min(prev.zoomLevel + 0.5, 4) } : null);
+          const zoomFactor = e.deltaY < 0 ? 1.15 : 0.85;
+          setLightboxData(prev => {
+            if (!prev) return null;
+            const next = Math.max(0.5, Math.min(6, prev.zoomLevel * zoomFactor));
+            if (next <= 1) {
+              setPanPosition({ x: 0, y: 0 });
+            }
+            return { ...prev, zoomLevel: Number(next.toFixed(2)) };
+          });
         };
 
-        const handleZoomOut = (e: React.MouseEvent) => {
-          e.stopPropagation();
-          setLightboxData(prev => prev ? { ...prev, zoomLevel: Math.max(prev.zoomLevel - 0.5, 0.5) } : null);
+        const handleMouseDown = (e: React.MouseEvent) => {
+          if (lightboxData.zoomLevel > 1) {
+            e.preventDefault();
+            setIsDragging(true);
+            setDragStart({ x: e.clientX - panPosition.x, y: e.clientY - panPosition.y });
+          }
+        };
+
+        const handleMouseMove = (e: React.MouseEvent) => {
+          if (isDragging && lightboxData.zoomLevel > 1) {
+            e.preventDefault();
+            setPanPosition({
+              x: e.clientX - dragStart.x,
+              y: e.clientY - dragStart.y
+            });
+          }
+        };
+
+        const handleMouseUp = () => {
+          setIsDragging(false);
         };
 
         const handleResetZoom = (e: React.MouseEvent) => {
           e.stopPropagation();
           setLightboxData(prev => prev ? { ...prev, zoomLevel: 1, rotation: 0 } : null);
+          setPanPosition({ x: 0, y: 0 });
         };
 
         const handleRotate = (e: React.MouseEvent) => {
@@ -1538,36 +1575,26 @@ export const SearchViewCatalog: React.FC<SearchViewCatalogProps> = ({
                 </div>
               </div>
 
-              {/* Toolbar: Zoom, Rotate, Grid View, Open Raw, Close */}
+              {/* Toolbar: Scroll Zoom Indicator, Fit, Rotate, Grid View, Open Raw, Close */}
               <div className="flex items-center space-x-2">
-                {/* Zoom Controls */}
-                <div className="flex items-center bg-white/10 rounded-xl p-0.5 border border-white/15">
-                  <button
-                    onClick={handleZoomOut}
-                    title="Zoom Out (-)"
-                    className="p-1.5 hover:bg-white/20 rounded-lg text-slate-200 transition-colors cursor-pointer"
-                  >
-                    <ZoomOut className="w-4 h-4" />
-                  </button>
-                  <span className="px-2 text-xs font-mono font-bold text-slate-300">
-                    {Math.round(lightboxData.zoomLevel * 100)}%
-                  </span>
-                  <button
-                    onClick={handleZoomIn}
-                    title="Zoom In (+)"
-                    className="p-1.5 hover:bg-white/20 rounded-lg text-slate-200 transition-colors cursor-pointer"
-                  >
-                    <ZoomIn className="w-4 h-4" />
-                  </button>
+                {/* Zoom Level Indicator & Guide */}
+                <div 
+                  className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl bg-white/10 border border-white/15 text-slate-200"
+                  title="Scroll mouse wheel over image to zoom in / out"
+                >
+                  <span className="text-xs font-mono font-bold">{Math.round(lightboxData.zoomLevel * 100)}%</span>
+                  <span className="text-[10px] text-slate-400 font-medium hidden sm:inline">• Scroll to Zoom</span>
                 </div>
 
-                <button
-                  onClick={handleResetZoom}
-                  title="Reset Zoom to 100%"
-                  className="px-2.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-semibold text-slate-200 border border-white/15 transition-colors cursor-pointer"
-                >
-                  Fit
-                </button>
+                {lightboxData.zoomLevel !== 1 && (
+                  <button
+                    onClick={handleResetZoom}
+                    title="Reset Zoom to 100% (Fit)"
+                    className="px-2.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-semibold text-slate-200 border border-white/15 transition-colors cursor-pointer"
+                  >
+                    Fit
+                  </button>
+                )}
 
                 <button
                   onClick={handleRotate}
@@ -1617,8 +1644,13 @@ export const SearchViewCatalog: React.FC<SearchViewCatalogProps> = ({
 
             {/* Main Image Stage (with Pan / Zoom) */}
             <div 
-              className="flex-1 relative flex items-center justify-center overflow-auto p-4 cursor-default"
+              className="flex-1 relative flex items-center justify-center overflow-hidden p-4 cursor-default select-none"
               onClick={(e) => e.stopPropagation()}
+              onWheel={handleWheel}
+              onMouseDown={handleMouseDown}
+              onMouseMove={handleMouseMove}
+              onMouseUp={handleMouseUp}
+              onMouseLeave={handleMouseUp}
             >
               {/* Previous Button */}
               <button
@@ -1631,16 +1663,22 @@ export const SearchViewCatalog: React.FC<SearchViewCatalogProps> = ({
 
               {shotUrl ? (
                 <div 
-                  className="transition-transform duration-200 ease-out flex items-center justify-center max-w-full max-h-full"
+                  className="flex items-center justify-center max-w-full max-h-full"
                   style={{
-                    transform: `scale(${lightboxData.zoomLevel}) rotate(${lightboxData.rotation}deg)`,
-                    transformOrigin: 'center center'
+                    transform: `translate(${panPosition.x}px, ${panPosition.y}px) scale(${lightboxData.zoomLevel}) rotate(${lightboxData.rotation}deg)`,
+                    transformOrigin: 'center center',
+                    transition: isDragging ? 'none' : 'transform 0.12s ease-out'
                   }}
                 >
                   <img
                     src={shotUrl}
                     alt={def.label}
-                    className="max-h-[72vh] max-w-[85vw] object-contain rounded-lg shadow-2xl border border-white/10"
+                    draggable={false}
+                    className={`max-h-[72vh] max-w-[85vw] object-contain rounded-lg shadow-2xl border border-white/10 select-none ${
+                      lightboxData.zoomLevel > 1 
+                        ? (isDragging ? 'cursor-grabbing' : 'cursor-grab') 
+                        : 'cursor-default'
+                    }`}
                     style={{ imageRendering: 'auto' }}
                   />
                 </div>
@@ -1677,7 +1715,10 @@ export const SearchViewCatalog: React.FC<SearchViewCatalogProps> = ({
                 return (
                   <button
                     key={d.shotNumber}
-                    onClick={() => setLightboxData(prev => prev ? { ...prev, currentShotNumber: d.shotNumber, zoomLevel: 1, rotation: 0 } : null)}
+                    onClick={() => {
+                      setLightboxData(prev => prev ? { ...prev, currentShotNumber: d.shotNumber, zoomLevel: 1, rotation: 0 } : null);
+                      setPanPosition({ x: 0, y: 0 });
+                    }}
                     className={`flex items-center space-x-2 px-3 py-1.5 rounded-xl border transition-all cursor-pointer shrink-0 ${
                       isSelected
                         ? 'bg-brand-600 text-white border-brand-400 shadow-md ring-2 ring-brand-400/40'

@@ -78,7 +78,7 @@ function getBaseIsbn(identifier) {
 // Helper to extract part number from identifier (e.g. 9788120309869_Part1 -> 1, 9788120309869_Part2 -> 2)
 function getPartNumber(identifier) {
   if (!identifier || typeof identifier !== 'string') return null;
-  const match = identifier.match(/_Part(\d+)/i);
+  const match = identifier.match(/_part\s*(\d+)/i) || identifier.match(/[_\-\s]p(\d+)[_\-\s\.]/i);
   return match ? parseInt(match[1], 10) : null;
 }
 
@@ -3508,35 +3508,184 @@ const KNOWN_S3_BUCKETS = [
 const s3ExplorerCaches = new Map();
 const activeExplorerFetches = new Map();
 
-function verifyJournalShots(files = [], expectedParts = 1) {
+// Helper to select 1 canonical image per shot (7 shots total), eliminating duplicates and part-duplicates
+function getShotType(fn) {
+  fn = (fn || '').toLowerCase();
+  // Book shots
+  if (fn.includes('front cover') || fn.includes('front_cover') || fn.includes('shot_3') || fn.includes('shot3') || /(?:^|[^0-9])3_front/i.test(fn) || (fn.includes('front') && !fn.includes('matter'))) return 'front';
+  if (fn.includes('back cover') || fn.includes('back_cover') || fn.includes('shot_7') || fn.includes('shot7') || /(?:^|[^0-9])7_back/i.test(fn) || fn.includes('back')) return 'back';
+  if (fn.includes('title page') || fn.includes('title_page') || fn.includes('shot_5') || fn.includes('shot5') || /(?:^|[^0-9])5_title/i.test(fn) || fn.includes('title')) return 'title';
+  if (fn.includes('spine') || fn.includes('shot_4') || fn.includes('shot4') || /(?:^|[^0-9])4_spine/i.test(fn)) return 'spine';
+  if (fn.includes('edition notice') || fn.includes('edition_notice') || fn.includes('front_matter') || fn.includes('front matter') || fn.includes('shot_6') || fn.includes('shot6') || /(?:^|[^0-9])6_edition/i.test(fn) || fn.includes('edition')) return 'edition';
+  // Box B checked before Box A to prevent false matches on "1_box" from ISBN ending with 1
+  if (fn.includes('box b') || fn.includes('box_b') || fn.includes('unbox') || fn.includes('shot_2') || fn.includes('shot2') || /(?:^|[^0-9])2_box/i.test(fn)) return 'boxB';
+  // Box A
+  if (fn.includes('box a') || fn.includes('box_a') || fn.includes('shot_1') || fn.includes('shot1') || /(?:^|[^0-9])1_box/i.test(fn) || fn.endsWith('box.jpg') || fn.includes('_box.jpg')) return 'boxA';
+  return 'other';
+}
+
+// Detect genuine multi-part books: only if at least 2 distinct parts have book shots
+function detectPartsCount(files = []) {
+  const partsWithBookShots = new Set();
+  for (const f of files) {
+    const fn = typeof f === 'string' ? f : f.filename || f.key || '';
+    const p = getPartNumber(fn);
+    const shot = getShotType(fn);
+    if (p !== null && ['front', 'back', 'title', 'spine', 'edition'].includes(shot)) {
+      partsWithBookShots.add(p);
+    }
+  }
+  return partsWithBookShots.size >= 2 ? Math.max(...partsWithBookShots) : 1;
+}
+
+// Helper to select clean canonical images (eliminating duplicate shots within each part)
+function getCanonicalJournalFiles(files = [], partsCount = 1) {
+  if (!Array.isArray(files) || files.length === 0) return [];
+
+  const getRank = (fn) => {
+    const shot = getShotType(fn);
+    switch (shot) {
+      case 'front': return 1;
+      case 'back': return 2;
+      case 'title': return 3;
+      case 'spine': return 4;
+      case 'edition': return 5;
+      case 'boxA': return 6;
+      case 'boxB': return 7;
+      default: return 99;
+    }
+  };
+
+  const sorted = [...files].sort((a, b) => {
+    const fnA = typeof a === 'string' ? a : a.filename || a.key || '';
+    const fnB = typeof b === 'string' ? b : b.filename || b.key || '';
+    return fnA.localeCompare(fnB, undefined, { numeric: true });
+  });
+
+  if (partsCount > 1) {
+    const partShotsMap = new Map();
+    const sharedBoxMap = new Map();
+    const unranked = [];
+
+    for (const f of sorted) {
+      const fn = typeof f === 'string' ? f : f.filename || f.key || '';
+      if (fn.startsWith('.') || fn.includes('.bak') || fn.endsWith('.json')) continue;
+      const rank = getRank(fn);
+      const part = getPartNumber(fn);
+
+      if (rank >= 1 && rank <= 7) {
+        if (part !== null) {
+          const key = `${part}_${rank}`;
+          if (!partShotsMap.has(key)) {
+            partShotsMap.set(key, f);
+          }
+        } else {
+          if (rank === 6 || rank === 7) {
+            if (!sharedBoxMap.has(rank)) sharedBoxMap.set(rank, f);
+          } else {
+            const key = `1_${rank}`;
+            if (!partShotsMap.has(key)) partShotsMap.set(key, f);
+          }
+        }
+      } else {
+        unranked.push(f);
+      }
+    }
+
+    const res = [];
+    for (let p = 1; p <= partsCount; p++) {
+      // 1..7: Front, Back, Title, Spine, Edition, Box A, Box B for this part
+      for (let r = 1; r <= 7; r++) {
+        const k = `${p}_${r}`;
+        if (partShotsMap.has(k)) {
+          res.push(partShotsMap.get(k));
+        }
+      }
+    }
+
+    // If box shots were shared (not parted), append shared Box A and Box B
+    const hasAnyPartedBox = Array.from(partShotsMap.keys()).some(k => k.endsWith('_6') || k.endsWith('_7'));
+    if (!hasAnyPartedBox) {
+      if (sharedBoxMap.has(6)) res.push(sharedBoxMap.get(6));
+      if (sharedBoxMap.has(7)) res.push(sharedBoxMap.get(7));
+    }
+
+    return res.length > 0 ? [...res, ...unranked] : sorted;
+  } else {
+    const shotMap = new Map();
+    const unranked = [];
+
+    for (const f of sorted) {
+      const fn = typeof f === 'string' ? f : f.filename || f.key || '';
+      if (fn.startsWith('.') || fn.includes('.bak') || fn.endsWith('.json')) continue;
+      const rank = getRank(fn);
+      if (rank >= 1 && rank <= 7) {
+        if (!shotMap.has(rank)) shotMap.set(rank, f);
+      } else {
+        unranked.push(f);
+      }
+    }
+    const res = [];
+    for (let r = 1; r <= 7; r++) {
+      if (shotMap.has(r)) res.push(shotMap.get(r));
+    }
+    return res.length > 0 ? [...res, ...unranked] : sorted;
+  }
+}
+
+function verifyJournalShots(files = [], expectedParts = null) {
   const filenames = files.map(f => (typeof f === 'string' ? f : f.filename || f.key || '').toLowerCase());
   
-  // Real shot presence checks (no fake shortcuts)
-  const frontCover = filenames.some(f => f.includes('front cover') || f.includes('front_cover') || f.includes('shot_3') || f.includes('3_front'));
-  const backCover = filenames.some(f => f.includes('back cover') || f.includes('back_cover') || f.includes('shot_7') || f.includes('7_back'));
-  const titlePage = filenames.some(f => f.includes('title page') || f.includes('title_page') || f.includes('shot_5') || f.includes('5_title'));
-  const spine = filenames.some(f => f.includes('spine') || f.includes('shot_4') || f.includes('4_spine'));
-  const editionNotice = filenames.some(f => f.includes('edition notice') || f.includes('edition_notice') || f.includes('front_matter') || f.includes('shot_6') || f.includes('6_edition'));
-  const boxA = filenames.some(f => f.includes('box a') || f.includes('box_a') || f.includes('shot_1') || f.includes('1_box') || f.endsWith('box.jpg') || f.includes('_box.jpg'));
-  const boxB = filenames.some(f => f.includes('box b') || f.includes('box_b') || f.includes('unbox') || f.includes('shot_2') || f.includes('2_box'));
+  const detectedParts = detectPartsCount(files);
+  const targetParts = expectedParts && expectedParts > 1 ? expectedParts : detectedParts;
+  const isMultiPart = targetParts > 1;
 
-  // Multipart detection
-  const distinctParts = new Set();
-  for (const f of filenames) {
-    const m = f.match(/_part(\d+)/i);
-    if (m) distinctParts.add(parseInt(m[1], 10));
+  const boxA = filenames.some(f => getShotType(f) === 'boxA');
+  const boxB = filenames.some(f => getShotType(f) === 'boxB');
+
+  let frontCover = false;
+  let backCover = false;
+  let titlePage = false;
+  let spine = false;
+  let editionNotice = false;
+  let allPartsComplete = false;
+
+  if (isMultiPart) {
+    let partsOk = true;
+    for (let p = 1; p <= targetParts; p++) {
+      const partFiles = filenames.filter(f => getPartNumber(f) === p);
+      const pFront = partFiles.some(f => getShotType(f) === 'front');
+      const pBack = partFiles.some(f => getShotType(f) === 'back');
+      const pTitle = partFiles.some(f => getShotType(f) === 'title');
+      const pSpine = partFiles.some(f => getShotType(f) === 'spine');
+      const pEdition = partFiles.some(f => getShotType(f) === 'edition');
+      if (!pFront || !pBack || !pTitle || !pSpine || !pEdition) {
+        partsOk = false;
+      }
+    }
+    allPartsComplete = partsOk;
+    frontCover = filenames.some(f => getShotType(f) === 'front');
+    backCover = filenames.some(f => getShotType(f) === 'back');
+    titlePage = filenames.some(f => getShotType(f) === 'title');
+    spine = filenames.some(f => getShotType(f) === 'spine');
+    editionNotice = filenames.some(f => getShotType(f) === 'edition');
+  } else {
+    frontCover = filenames.some(f => getShotType(f) === 'front');
+    backCover = filenames.some(f => getShotType(f) === 'back');
+    titlePage = filenames.some(f => getShotType(f) === 'title');
+    spine = filenames.some(f => getShotType(f) === 'spine');
+    editionNotice = filenames.some(f => getShotType(f) === 'edition');
+    allPartsComplete = Boolean(frontCover && backCover && titlePage && spine && editionNotice);
   }
-  const actualParts = distinctParts.size || (files.length >= 14 ? Math.floor(files.length / 7) : 1);
-  const targetParts = Math.max(expectedParts || 1, actualParts);
 
-  const imageFiles = filenames.filter(f => !f.endsWith('.json') && !f.startsWith('.') && !f.includes('.bak'));
-  const expectedShotsCount = targetParts * 7;
-  const hasRequiredCount = imageFiles.length >= expectedShotsCount;
-  const allShotsPresent = Boolean(frontCover && backCover && titlePage && spine && editionNotice && boxA && boxB);
+  // Box complete: Box A and Box B, or Box A if station captured 1 box photo
+  const boxComplete = (boxA && boxB) || (boxA && !boxB && filenames.length >= (isMultiPart ? 1 + targetParts * 5 : 6));
+  const allComplete = Boolean(boxComplete && allPartsComplete);
 
-  // A journal is genuinely complete IF AND ONLY IF all 7 shots are found AND file count meets required parts
-  const allComplete = Boolean(allShotsPresent && hasRequiredCount);
-  const allPartsComplete = Boolean(actualParts >= targetParts && allComplete);
+  const hasPartedBox = filenames.some(f => {
+    const s = getShotType(f);
+    return (s === 'boxA' || s === 'boxB') && getPartNumber(f) !== null;
+  });
 
   return {
     frontCover: Boolean(frontCover),
@@ -3548,10 +3697,10 @@ function verifyJournalShots(files = [], expectedParts = 1) {
     boxB: Boolean(boxB),
     allComplete,
     allPartsComplete,
-    actualParts,
+    actualParts: targetParts,
     expectedParts: targetParts,
-    filesCount: imageFiles.length,
-    expectedCount: expectedShotsCount
+    filesCount: files.length,
+    expectedCount: isMultiPart ? (hasPartedBox ? targetParts * 7 : 2 + targetParts * 5) : 7
   };
 }
 
@@ -3711,24 +3860,16 @@ async function loadS3ExplorerData({ targetBucket = 'innoscanjagjx1-s3', basePref
     let multiPartJournals = 0;
 
     for (const [isbn, data] of isbns.entries()) {
-      const hasPartFiles = Boolean(data.files.some(f => /_part\d+/i.test(f.filename || f.key || '')));
-      let partsCount = 1;
-      if (hasPartFiles) {
-        const distinctParts = new Set();
-        for (const f of data.files) {
-          const m = (f.filename || f.key || '').match(/_part(\d+)/i);
-          if (m) distinctParts.add(parseInt(m[1], 10));
-        }
-        partsCount = distinctParts.size || (data.files.length >= 14 ? Math.floor(data.files.length / 7) : 1);
-      } else if (data.files.length >= 14) {
-        partsCount = Math.floor(data.files.length / 7);
-      }
+      const partsCount = detectPartsCount(data.files);
       data.partsCount = partsCount;
+      data.canonicalFiles = getCanonicalJournalFiles(data.files, partsCount);
 
       const shots = verifyJournalShots(data.files, partsCount);
       data.shots = shots;
 
-      if (partsCount > 1) multiPartJournals++;
+      if (partsCount > 1) {
+        multiPartJournals++;
+      }
       if (shots.allComplete) {
         completeJournals++;
       } else {
@@ -3851,12 +3992,12 @@ async function generateJaguarQcExport({ targetLot = 'Lot-159J', scope = 'capture
   function buildRow(item, sNoVal, s3Entry) {
     const cleanIsbn = String(item.isbn || '').trim();
     const data = s3Entry || s3Map.get(cleanIsbn);
-    const files = data ? data.files : [];
-    const expectedParts = parseInt(item.parts, 10) || (data ? data.partsCount : 1) || 1;
-    const shots = verifyJournalShots(files, expectedParts);
+    const partsCount = data?.partsCount || (data ? detectPartsCount(data.files) : (parseInt(item.parts, 10) || 1));
+    const files = data ? (data.canonicalFiles || getCanonicalJournalFiles(data.files, partsCount)) : [];
+    const shots = verifyJournalShots(data?.files || files, partsCount);
     const isCaptured = Boolean(data && files.length > 0);
 
-    const partsVal = data?.partsCount || expectedParts || 1;
+    const partsVal = partsCount;
     const boxNo = item.boxNumber ? (isNaN(item.boxNumber) ? item.boxNumber : Number(item.boxNumber)) : '';
     const isbnVal = isNaN(cleanIsbn) ? cleanIsbn : Number(cleanIsbn);
     const pubYear = item.publicationYear ? (isNaN(item.publicationYear) ? item.publicationYear : Number(item.publicationYear)) : '';
@@ -4151,10 +4292,10 @@ app.get('/api/s3/explorer/items', async (req, res) => {
       if (targetDate && targetDate !== 'all' && s3Data.date !== targetDate) continue;
 
       const m = manifestMap.get(isbn) || {};
-      const expectedParts = parseInt(m.parts, 10) || s3Data.partsCount || 1;
-      const shots = s3Data.shots || verifyJournalShots(s3Data.files, expectedParts);
+      const partsCount = s3Data.partsCount || detectPartsCount(s3Data.files);
+      const shots = s3Data.shots || verifyJournalShots(s3Data.files, partsCount);
       const isComplete = Boolean(shots.allComplete);
-      const isMultiPart = Boolean((s3Data.partsCount && s3Data.partsCount > 1) || (shots.actualParts && shots.actualParts > 1));
+      const isMultiPart = Boolean(partsCount > 1);
 
       if (filter === 'complete' && !isComplete) continue;
       if (filter === 'incomplete' && isComplete) continue;
@@ -4172,6 +4313,8 @@ app.get('/api/s3/explorer/items', async (req, res) => {
         if (!matchIsbn && !matchTitle && !matchBox && !matchPub) continue;
       }
 
+      const canonicalFiles = s3Data.canonicalFiles || getCanonicalJournalFiles(s3Data.files, partsCount);
+
       items.push({
         sNo: m.sNo ? parseInt(m.sNo, 10) : counter++,
         isbn,
@@ -4184,7 +4327,7 @@ app.get('/api/s3/explorer/items', async (req, res) => {
         publicationYear: m.publicationYear || '',
         volume: m.volume || '',
         issues: m.issues || '',
-        parts: s3Data.partsCount || shots.actualParts || 1,
+        parts: partsCount,
         noidaRemarks: isMustang ? 'Mustang Verification' : 'Jaguar Phase-09',
         inventoryStatus: isComplete ? 'Ok For Scanning' : 'Incomplete',
         shots: {
@@ -4198,10 +4341,10 @@ app.get('/api/s3/explorer/items', async (req, res) => {
         },
         allImagesComplete: isComplete,
         allPartsComplete: Boolean(shots.allPartsComplete),
-        fileCount: s3Data.files.length,
+        fileCount: canonicalFiles.length,
         s3Path: s3Data.s3Path,
         captureDate: s3Data.date,
-        files: s3Data.files
+        files: canonicalFiles
       });
     }
 
