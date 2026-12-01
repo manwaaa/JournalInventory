@@ -51,7 +51,11 @@ import {
   ManifestData,
   ManifestItem,
   SHOT_DEFINITIONS,
-  BOX_SPINE_SHOTS
+  BOX_SPINE_SHOTS,
+  CameraResolutionPreset,
+  CameraCaptureMode,
+  CameraImageAdjustments,
+  DEFAULT_CAMERA_ADJUSTMENTS
 } from './types';
 
 type UndoHistoryAction = {
@@ -190,6 +194,12 @@ export function App() {
     isStreaming,
     cameraError,
     resolution,
+    photoMaxResolution,
+    resolutionPreset,
+    captureMode,
+    imageAdjustments,
+    hardwareCapabilities,
+    hardwareSettings,
     rotation,
     flipHorizontal,
     flipVertical,
@@ -205,12 +215,58 @@ export function App() {
     setBoxCameraDeviceId,
     setBookCameraDeviceId,
     setAutoSwitchCamera,
+    setResolutionPreset,
+    setCaptureMode,
+    setImageAdjustments,
+    resetImageAdjustments,
+    applyHardwareSetting,
+    resetHardwareSettings,
     quickSwitchCamera,
     autoSwitchForStep,
     toggleTorch,
     switchCamera,
     captureSnapshot
   } = useCamera();
+
+  const configSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Sync persisted backend camera configuration into useCamera hook
+  const applyConfigToCamera = useCallback((cfg: SystemConfig | null) => {
+    if (!cfg) return;
+    if (cfg.cameraResolution && cfg.cameraResolution !== resolutionPreset) {
+      setResolutionPreset(cfg.cameraResolution as CameraResolutionPreset);
+    }
+    if ((cfg.cameraCaptureMode === 'still_photo' || cfg.cameraCaptureMode === 'stream') && cfg.cameraCaptureMode !== captureMode) {
+      setCaptureMode(cfg.cameraCaptureMode);
+    }
+    if (cfg.cameraAdjustments) {
+      setImageAdjustments(cfg.cameraAdjustments);
+    }
+  }, [resolutionPreset, captureMode, setResolutionPreset, setCaptureMode, setImageAdjustments]);
+
+  // Persist quick viewfinder camera quality/tuning edits back to backend config (debounced for sliders)
+  const persistCameraConfigPatch = useCallback((patch: Partial<SystemConfig>, debounceMs = 0) => {
+    setSystemConfig((prev) => (prev ? { ...prev, ...patch } : prev));
+    if (configSaveTimerRef.current) {
+      clearTimeout(configSaveTimerRef.current);
+    }
+    const sendPatch = async () => {
+      try {
+        await fetch('/api/system/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch)
+        });
+      } catch (e) {
+        console.warn('Failed to persist camera quality settings:', e);
+      }
+    };
+    if (debounceMs > 0) {
+      configSaveTimerRef.current = setTimeout(sendPatch, debounceMs);
+    } else {
+      sendPatch();
+    }
+  }, []);
 
   // Auto-switch camera as steps advance (if Dual Camera auto-switching is enabled)
   useEffect(() => {
@@ -269,6 +325,7 @@ export function App() {
         if (resConfig.ok) {
           const cfg = await resConfig.json();
           setSystemConfig(cfg);
+          applyConfigToCamera(cfg);
           if (cfg.activeClient) {
             setActiveClient(cfg.activeClient);
           }
@@ -1019,12 +1076,16 @@ export function App() {
       timestamp: new Date().toLocaleString()
     } : null;
 
-    const result = captureSnapshot({
-      quality: systemConfig?.imageQuality || 0.95,
-      watermark: watermarkConfig
+    setIsCapturing(true);
+    const result = await captureSnapshot({
+      quality: systemConfig?.imageQuality ?? 0.95,
+      watermark: watermarkConfig,
+      captureMode,
+      adjustments: imageAdjustments
     });
 
     if (!result) {
+      setIsCapturing(false);
       setToastAlert({
         message: 'Could not capture frame from camera stream.',
         type: 'error'
@@ -1035,6 +1096,7 @@ export function App() {
     playAudioCue('shutter');
 
     if (result.isBlurry && systemConfig?.blurCheckEnabled !== false) {
+      setIsCapturing(false);
       setBlurWarning({
         shotNumber,
         base64Data: result.base64Data,
@@ -2012,6 +2074,35 @@ export function App() {
                   onToggleFlipH={toggleFlipHorizontal}
                   onToggleFlipV={toggleFlipVertical}
                   onResetOrientation={resetOrientation}
+                  photoMaxResolution={photoMaxResolution}
+                  resolutionPreset={resolutionPreset}
+                  captureMode={captureMode}
+                  imageQuality={systemConfig?.imageQuality ?? 0.95}
+                  imageAdjustments={imageAdjustments}
+                  hardwareCapabilities={hardwareCapabilities}
+                  hardwareSettings={hardwareSettings}
+                  onResolutionPresetChange={(preset: CameraResolutionPreset) => {
+                    setResolutionPreset(preset);
+                    persistCameraConfigPatch({ cameraResolution: preset });
+                  }}
+                  onCaptureModeChange={(mode: CameraCaptureMode) => {
+                    setCaptureMode(mode);
+                    persistCameraConfigPatch({ cameraCaptureMode: mode });
+                  }}
+                  onImageQualityChange={(q: number) => {
+                    persistCameraConfigPatch({ imageQuality: q }, 350);
+                  }}
+                  onImageAdjustmentsChange={(next: Partial<CameraImageAdjustments>) => {
+                    const merged = { ...imageAdjustments, ...next };
+                    setImageAdjustments(merged);
+                    persistCameraConfigPatch({ cameraAdjustments: merged }, 350);
+                  }}
+                  onResetImageAdjustments={() => {
+                    resetImageAdjustments();
+                    persistCameraConfigPatch({ cameraAdjustments: { ...DEFAULT_CAMERA_ADJUSTMENTS } });
+                  }}
+                  onApplyHardwareSetting={applyHardwareSetting}
+                  onResetHardwareSettings={resetHardwareSettings}
                 />
               </div>
 
@@ -2344,6 +2435,8 @@ export function App() {
         onClose={() => setSettingsModalOpen(false)}
         config={systemConfig}
         devices={devices}
+        activeResolution={resolution}
+        photoMaxResolution={photoMaxResolution}
         boxCameraDeviceId={boxCameraDeviceId}
         bookCameraDeviceId={bookCameraDeviceId}
         autoSwitchCamera={autoSwitchCamera}
@@ -2356,7 +2449,10 @@ export function App() {
         onBoxCameraChange={setBoxCameraDeviceId}
         onBookCameraChange={setBookCameraDeviceId}
         onAutoSwitchCameraChange={setAutoSwitchCamera}
-        onConfigSaved={(newCfg) => setSystemConfig(newCfg)}
+        onConfigSaved={(newCfg) => {
+          setSystemConfig(newCfg);
+          applyConfigToCamera(newCfg);
+        }}
       />
 
       {/* Mobile Pairing Modal */}

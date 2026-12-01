@@ -16,15 +16,23 @@ import {
   ArrowLeftRight,
   RotateCw,
   FlipHorizontal,
-  FlipVertical
+  FlipVertical,
+  SlidersHorizontal
 } from 'lucide-react';
-import { CameraDevice, SystemConfig } from '../types';
+import {
+  CameraDevice,
+  SystemConfig,
+  CAMERA_RESOLUTION_PRESETS,
+  CameraCaptureMode
+} from '../types';
 
 interface SettingsModalProps {
   isOpen: boolean;
   onClose: () => void;
   config?: SystemConfig | null;
   devices?: CameraDevice[];
+  activeResolution?: { width: number; height: number };
+  photoMaxResolution?: { width: number; height: number } | null;
   boxCameraDeviceId?: string;
   bookCameraDeviceId?: string;
   autoSwitchCamera?: boolean;
@@ -45,6 +53,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   isOpen,
   onClose,
   devices = [],
+  activeResolution,
+  photoMaxResolution,
   boxCameraDeviceId = '',
   bookCameraDeviceId = '',
   autoSwitchCamera = true,
@@ -65,7 +75,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     autoOpenExplorer: false,
     soundEnabled: true,
     imageQuality: 0.95,
-    cameraResolution: '1080p',
+    cameraResolution: 'max',
+    cameraCaptureMode: 'still_photo',
     enforceManifest: false,
     s3Enabled: false,
     s3Bucket: '',
@@ -591,6 +602,77 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <p className="text-[10px] text-slate-500 mt-1.5">
                 Rotates & flips both the live viewfinder and the saved photo proof files on this PC.
               </p>
+            </div>
+
+            {/* Camera Resolution, Capture Mode & Saved JPEG Quality */}
+            <div className="pt-3 border-t border-indigo-100 space-y-3">
+              <div className="flex items-center justify-between">
+                <label className="text-[11px] font-bold text-slate-700 flex items-center space-x-1.5">
+                  <SlidersHorizontal className="w-3.5 h-3.5 text-indigo-600" />
+                  <span>Camera Resolution &amp; Image Quality (CZUR / High-Res Cameras)</span>
+                </label>
+                {activeResolution && activeResolution.width > 0 && (
+                  <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-white text-indigo-700 border border-indigo-200">
+                    Active: {activeResolution.width}×{activeResolution.height}
+                    {photoMaxResolution ? ` | Still Pin: ${photoMaxResolution.width}×${photoMaxResolution.height}` : ''}
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    Sensor Resolution Preset
+                  </label>
+                  <select
+                    value={config.cameraResolution || 'max'}
+                    onChange={(e) => setConfig({ ...config, cameraResolution: e.target.value })}
+                    className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs outline-none focus:ring-2 focus:ring-brand-500 cursor-pointer"
+                  >
+                    {CAMERA_RESOLUTION_PRESETS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label} — {opt.description}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    Photo Capture Mode
+                  </label>
+                  <select
+                    value={config.cameraCaptureMode || 'still_photo'}
+                    onChange={(e) => setConfig({ ...config, cameraCaptureMode: e.target.value as CameraCaptureMode })}
+                    className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs outline-none focus:ring-2 focus:ring-brand-500 cursor-pointer"
+                  >
+                    <option value="still_photo">HD Hardware Still Photo (Matches Windows Camera App)</option>
+                    <option value="stream">Live Video Stream Frame (Fastest)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between text-[11px] mb-1">
+                  <span className="font-bold text-slate-700">Saved JPEG Compression Quality</span>
+                  <span className="font-mono font-extrabold text-brand-700">
+                    {Math.round((config.imageQuality ?? 0.95) * 100)}%
+                    {(config.imageQuality ?? 0.95) >= 0.99 ? ' (Maximum)' : (config.imageQuality ?? 0.95) >= 0.94 ? ' (Recommended)' : ''}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={70}
+                  max={100}
+                  step={1}
+                  value={Math.round((config.imageQuality ?? 0.95) * 100)}
+                  onChange={(e) => setConfig({ ...config, imageQuality: Number(e.target.value) / 100 })}
+                  className="w-full accent-brand-600 cursor-pointer"
+                />
+                <p className="text-[10px] text-slate-500 mt-0.5">
+                  Tip: You can also fine-tune live hardware Focus, Sharpness, Brightness &amp; Contrast directly from the <b>Quality</b> button on the viewfinder.
+                </p>
+              </div>
             </div>
           </div>
 

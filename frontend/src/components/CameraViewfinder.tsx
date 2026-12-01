@@ -1,6 +1,18 @@
 import React, { useState, useEffect } from 'react';
-import { Camera, CameraOff, RefreshCw, AlertCircle, Zap, ZapOff, ArrowRight, Package, ArrowLeftRight, Check, CheckCircle2, RotateCcw, RotateCw, FlipHorizontal, FlipVertical } from 'lucide-react';
-import { CameraDevice, CaptureStep, SHOT_DEFINITIONS, StationRole } from '../types';
+import { Camera, CameraOff, RefreshCw, AlertCircle, Zap, ZapOff, ArrowRight, Package, ArrowLeftRight, Check, CheckCircle2, RotateCcw, RotateCw, FlipHorizontal, FlipVertical, SlidersHorizontal, X, Sparkles } from 'lucide-react';
+import {
+  CameraDevice,
+  CaptureStep,
+  SHOT_DEFINITIONS,
+  StationRole,
+  CameraResolutionPreset,
+  CameraCaptureMode,
+  CAMERA_RESOLUTION_PRESETS,
+  CameraHardwareCapabilities,
+  CameraHardwareSettings,
+  CameraImageAdjustments,
+  DEFAULT_CAMERA_ADJUSTMENTS
+} from '../types';
 
 interface CameraViewfinderProps {
   videoRef: React.RefObject<HTMLVideoElement>;
@@ -39,6 +51,20 @@ interface CameraViewfinderProps {
   onToggleFlipV?: () => void;
   onResetOrientation?: () => void;
   onEnsureStream?: () => void;
+  photoMaxResolution?: { width: number; height: number } | null;
+  resolutionPreset?: CameraResolutionPreset;
+  captureMode?: CameraCaptureMode;
+  imageQuality?: number;
+  imageAdjustments?: CameraImageAdjustments;
+  hardwareCapabilities?: CameraHardwareCapabilities;
+  hardwareSettings?: CameraHardwareSettings;
+  onResolutionPresetChange?: (preset: CameraResolutionPreset) => void;
+  onCaptureModeChange?: (mode: CameraCaptureMode) => void;
+  onImageQualityChange?: (quality: number) => void;
+  onImageAdjustmentsChange?: (next: Partial<CameraImageAdjustments>) => void;
+  onResetImageAdjustments?: () => void;
+  onApplyHardwareSetting?: (key: keyof CameraHardwareSettings, value: number | string) => Promise<boolean>;
+  onResetHardwareSettings?: () => Promise<void>;
 }
 
 export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
@@ -77,9 +103,24 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   onToggleFlipH,
   onToggleFlipV,
   onResetOrientation,
-  onEnsureStream
+  onEnsureStream,
+  photoMaxResolution = null,
+  resolutionPreset = 'max',
+  captureMode = 'still_photo',
+  imageQuality = 0.95,
+  imageAdjustments = DEFAULT_CAMERA_ADJUSTMENTS,
+  hardwareCapabilities = {},
+  hardwareSettings = {},
+  onResolutionPresetChange,
+  onCaptureModeChange,
+  onImageQualityChange,
+  onImageAdjustmentsChange,
+  onResetImageAdjustments,
+  onApplyHardwareSetting,
+  onResetHardwareSettings
 }) => {
   const [triggerFlash, setTriggerFlash] = useState<boolean>(false);
+  const [showQualityPanel, setShowQualityPanel] = useState<boolean>(false);
 
   // When viewfinder mounts or becomes visible, verify video stream is playing
   useEffect(() => {
@@ -280,9 +321,38 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           )}
 
           {resolution.width > 0 && (
-            <span className="bg-black/70 backdrop-blur-md text-slate-200 text-[11px] font-mono px-2.5 py-1 rounded-lg border border-white/10 hidden sm:inline-block">
-              {resolution.width}×{resolution.height}
-            </span>
+            <button
+              type="button"
+              onClick={() => setShowQualityPanel((prev) => !prev)}
+              title="Adjust camera resolution, hardware focus/sharpness, and image quality"
+              className={`backdrop-blur-md text-[11px] font-mono px-2.5 py-1.5 rounded-xl border flex items-center space-x-1.5 transition-all active:scale-95 cursor-pointer ${
+                showQualityPanel
+                  ? 'bg-brand-600 text-white border-brand-400 shadow-md shadow-brand-500/30'
+                  : 'bg-black/75 hover:bg-black/95 text-slate-100 border-white/20'
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 text-brand-300" />
+              <span className="hidden sm:inline font-sans font-bold">Quality</span>
+              <span className="text-slate-300 hidden md:inline">
+                {resolution.width}×{resolution.height} • {Math.round(imageQuality * 100)}%
+              </span>
+            </button>
+          )}
+
+          {resolution.width === 0 && (
+            <button
+              type="button"
+              onClick={() => setShowQualityPanel((prev) => !prev)}
+              title="Open camera quality & resolution tuning"
+              className={`backdrop-blur-md text-[11px] font-bold px-2.5 py-1.5 rounded-xl border flex items-center space-x-1.5 transition-all active:scale-95 cursor-pointer ${
+                showQualityPanel
+                  ? 'bg-brand-600 text-white border-brand-400'
+                  : 'bg-black/75 hover:bg-black/95 text-slate-100 border-white/20'
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span>Quality</span>
+            </button>
           )}
 
           {/* Flashlight / Torch Toggle (Mobile) */}
@@ -316,12 +386,541 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                 ? (resolution.width > 0 && resolution.height > 0 ? resolution.height / resolution.width : 9 / 16)
                 : 1
             }) scaleX(${flipHorizontal ? -1 : 1}) scaleY(${flipVertical ? -1 : 1})`,
-            transformOrigin: 'center center'
+            transformOrigin: 'center center',
+            filter:
+              imageAdjustments.brightness !== 100 ||
+              imageAdjustments.contrast !== 100 ||
+              imageAdjustments.saturation !== 100
+                ? `brightness(${imageAdjustments.brightness}%) contrast(${imageAdjustments.contrast}%) saturate(${imageAdjustments.saturation}%)`
+                : undefined
           }}
           className={`w-full h-full object-contain transition-transform duration-300 ease-out ${
             isCameraUnavailable ? 'opacity-0' : 'opacity-100'
           }`}
         />
+
+        {/* Live Camera Quality & Hardware Tuning Panel */}
+        {showQualityPanel && (() => {
+          const hasHardwareControls = Boolean(
+            hardwareCapabilities.sharpness ||
+            hardwareCapabilities.brightness ||
+            hardwareCapabilities.contrast ||
+            hardwareCapabilities.saturation ||
+            hardwareCapabilities.focusMode ||
+            hardwareCapabilities.focusDistance ||
+            hardwareCapabilities.exposureMode ||
+            hardwareCapabilities.exposureTime ||
+            hardwareCapabilities.exposureCompensation ||
+            hardwareCapabilities.whiteBalanceMode ||
+            hardwareCapabilities.colorTemperature ||
+            hardwareCapabilities.zoom
+          );
+
+          const isTunedSoftware =
+            imageAdjustments.brightness !== 100 ||
+            imageAdjustments.contrast !== 100 ||
+            imageAdjustments.saturation !== 100 ||
+            imageAdjustments.sharpness !== 0;
+
+          return (
+            <div
+              className="absolute top-14 right-3 bottom-3 w-72 sm:w-80 bg-slate-950/92 backdrop-blur-md border border-white/20 rounded-2xl shadow-2xl z-30 flex flex-col text-white overflow-hidden animate-fade-in"
+              onClick={(e) => e.stopPropagation()}
+            >
+              {/* Panel Header */}
+              <div className="px-3.5 py-2.5 border-b border-white/15 flex items-center justify-between bg-white/5 shrink-0">
+                <div className="flex items-center space-x-2">
+                  <SlidersHorizontal className="w-4 h-4 text-brand-400" />
+                  <div>
+                    <h4 className="text-xs font-extrabold tracking-tight text-white">Camera Quality &amp; Tuning</h4>
+                    <p className="text-[10px] text-slate-400 font-mono">
+                      Stream: {resolution.width > 0 ? `${resolution.width}×${resolution.height}` : 'Detecting...'}
+                      {photoMaxResolution ? ` • Still: ${photoMaxResolution.width}×${photoMaxResolution.height}` : ''}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowQualityPanel(false)}
+                  className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
+                  title="Close tuning panel"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Scrollable Controls */}
+              <div className="p-3.5 space-y-3.5 overflow-y-auto flex-1 text-xs">
+                {/* Quick 1-Click Presets */}
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (onResolutionPresetChange) onResolutionPresetChange('max');
+                      if (onCaptureModeChange) onCaptureModeChange('still_photo');
+                      if (onImageQualityChange) onImageQualityChange(0.98);
+                      if (onImageAdjustmentsChange) {
+                        onImageAdjustmentsChange({
+                          brightness: 102,
+                          contrast: 110,
+                          saturation: 100,
+                          sharpness: 45
+                        });
+                      }
+                      if (onApplyHardwareSetting) {
+                        if (hardwareCapabilities.focusMode?.includes('continuous')) {
+                          await onApplyHardwareSetting('focusMode', 'continuous');
+                        }
+                        if (hardwareCapabilities.sharpness) {
+                          const targetSharp = Math.round(
+                            hardwareCapabilities.sharpness.min +
+                              (hardwareCapabilities.sharpness.max - hardwareCapabilities.sharpness.min) * 0.75
+                          );
+                          await onApplyHardwareSetting('sharpness', targetSharp);
+                        }
+                      }
+                    }}
+                    className="px-2.5 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-bold text-[11px] flex items-center justify-center space-x-1 shadow-md cursor-pointer"
+                    title="Locks max sensor resolution, 98% JPEG, and crisp book text sharpness"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                    <span>Crystal Clear</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (onResolutionPresetChange) onResolutionPresetChange('max');
+                      if (onCaptureModeChange) onCaptureModeChange('still_photo');
+                      if (onImageQualityChange) onImageQualityChange(0.95);
+                      if (onResetImageAdjustments) onResetImageAdjustments();
+                      if (onResetHardwareSettings) onResetHardwareSettings();
+                    }}
+                    className="px-2.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-slate-200 border border-white/15 font-bold text-[11px] cursor-pointer"
+                    title="Reset camera tuning back to natural raw output"
+                  >
+                    Natural Raw
+                  </button>
+                </div>
+
+                {/* Alert if camera is running below its hardware max */}
+                {hardwareCapabilities.width?.max &&
+                  resolution.width > 0 &&
+                  resolution.width < hardwareCapabilities.width.max &&
+                  onResolutionPresetChange && (
+                    <div className="p-2 rounded-xl bg-amber-500/15 border border-amber-400/40 flex items-center justify-between gap-2 text-[10px] text-amber-200">
+                      <span>
+                        Running below max ({hardwareCapabilities.width.max}×{hardwareCapabilities.height?.max})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => onResolutionPresetChange('max')}
+                        className="px-2 py-0.5 rounded bg-amber-400 text-slate-950 font-extrabold shrink-0 cursor-pointer"
+                      >
+                        Use Max
+                      </button>
+                    </div>
+                  )}
+
+                {/* 1. Resolution Preset */}
+                {onResolutionPresetChange && (
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-bold text-slate-200 flex items-center justify-between">
+                      <span>Sensor Resolution</span>
+                      {hardwareCapabilities.width?.max && hardwareCapabilities.height?.max && (
+                        <span className="text-[10px] font-mono text-emerald-400">
+                          Max: {hardwareCapabilities.width.max}×{hardwareCapabilities.height.max}
+                        </span>
+                      )}
+                    </label>
+                    <select
+                      value={resolutionPreset}
+                      onChange={(e) => onResolutionPresetChange(e.target.value as CameraResolutionPreset)}
+                      className="w-full bg-slate-900 border border-white/20 rounded-xl px-2.5 py-1.5 text-xs text-white outline-none focus:ring-2 focus:ring-brand-500 cursor-pointer"
+                    >
+                      {CAMERA_RESOLUTION_PRESETS.filter((opt) => {
+                        if (opt.id === 'max' || opt.id === resolutionPreset) return true;
+                        const maxW = hardwareCapabilities.width?.max;
+                        const maxH = hardwareCapabilities.height?.max;
+                        if (maxW && maxH) {
+                          return opt.width <= maxW && opt.height <= maxH;
+                        }
+                        return true;
+                      }).map((opt) => (
+                        <option key={opt.id} value={opt.id} className="bg-slate-900 text-white">
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {/* 2. Capture Mode */}
+                {onCaptureModeChange && (
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-bold text-slate-200 block">
+                      Capture Engine
+                    </label>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => onCaptureModeChange('still_photo')}
+                        className={`px-2 py-1.5 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                          captureMode === 'still_photo'
+                            ? 'bg-brand-600 text-white border-brand-400 shadow-sm'
+                            : 'bg-white/5 text-slate-300 border-white/15 hover:bg-white/10'
+                        }`}
+                        title="Uses camera hardware still-photo pin (matches Windows Camera App)"
+                      >
+                        HD Still Photo
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onCaptureModeChange('stream')}
+                        className={`px-2 py-1.5 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                          captureMode === 'stream'
+                            ? 'bg-brand-600 text-white border-brand-400 shadow-sm'
+                            : 'bg-white/5 text-slate-300 border-white/15 hover:bg-white/10'
+                        }`}
+                        title="Captures directly from live video feed"
+                      >
+                        Live Stream
+                      </button>
+                    </div>
+                    <p className="text-[10px] text-slate-400">
+                      {captureMode === 'still_photo'
+                        ? 'Uses full-sensor still capture (like Windows Camera app), with auto stream fallback.'
+                        : 'Instant capture directly from live video frame.'}
+                    </p>
+                  </div>
+                )}
+
+                {/* 3. Saved JPEG Quality */}
+                {onImageQualityChange && (
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-bold text-slate-200">Saved JPEG Quality</span>
+                      <span className="font-mono font-bold text-brand-300">
+                        {Math.round(imageQuality * 100)}%{imageQuality >= 0.99 ? ' (Max)' : ''}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={70}
+                      max={100}
+                      step={1}
+                      value={Math.round(imageQuality * 100)}
+                      onChange={(e) => onImageQualityChange(Number(e.target.value) / 100)}
+                      className="w-full accent-brand-500 cursor-pointer"
+                    />
+                  </div>
+                )}
+
+                {/* 4. Hardware UVC Camera Driver Controls (CZUR / USB Camera) */}
+                {hasHardwareControls && onApplyHardwareSetting && (
+                  <div className="pt-2.5 border-t border-white/15 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-extrabold uppercase tracking-wider text-emerald-400">
+                        Camera Hardware (UVC)
+                      </span>
+                      {onResetHardwareSettings && (
+                        <button
+                          type="button"
+                          onClick={onResetHardwareSettings}
+                          className="text-[10px] font-semibold text-slate-300 hover:text-white underline cursor-pointer"
+                        >
+                          Reset Cam
+                        </button>
+                      )}
+                    </div>
+
+                    {hardwareCapabilities.focusMode && hardwareCapabilities.focusMode.length > 0 && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] text-slate-300">Focus Mode</span>
+                        <div className="flex gap-1">
+                          {hardwareCapabilities.focusMode.map((mode) => (
+                            <button
+                              key={mode}
+                              type="button"
+                              onClick={() => onApplyHardwareSetting('focusMode', mode)}
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold border capitalize cursor-pointer ${
+                                hardwareSettings.focusMode === mode
+                                  ? 'bg-emerald-600 text-white border-emerald-400'
+                                  : 'bg-white/5 text-slate-300 border-white/15 hover:bg-white/10'
+                              }`}
+                            >
+                              {mode === 'continuous' ? 'Auto' : mode}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {hardwareCapabilities.focusDistance && (
+                      <div className="space-y-0.5">
+                        <div className="flex justify-between text-[11px]">
+                          <span className="text-slate-300">Focus Distance</span>
+                          <span className="font-mono text-slate-400">{hardwareSettings.focusDistance ?? '-'}</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={hardwareCapabilities.focusDistance.min}
+                          max={hardwareCapabilities.focusDistance.max}
+                          step={hardwareCapabilities.focusDistance.step}
+                          value={hardwareSettings.focusDistance ?? hardwareCapabilities.focusDistance.min}
+                          onChange={(e) => {
+                            if (hardwareCapabilities.focusMode?.includes('manual') && hardwareSettings.focusMode !== 'manual') {
+                              onApplyHardwareSetting('focusMode', 'manual');
+                            }
+                            onApplyHardwareSetting('focusDistance', Number(e.target.value));
+                          }}
+                          className="w-full accent-emerald-400 cursor-pointer"
+                        />
+                      </div>
+                    )}
+
+                    {hardwareCapabilities.sharpness && (
+                      <div className="space-y-0.5">
+                        <div className="flex justify-between text-[11px]">
+                          <span className="text-slate-300">HW Sharpness</span>
+                          <span className="font-mono text-slate-400">{hardwareSettings.sharpness ?? '-'}</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={hardwareCapabilities.sharpness.min}
+                          max={hardwareCapabilities.sharpness.max}
+                          step={hardwareCapabilities.sharpness.step}
+                          value={hardwareSettings.sharpness ?? hardwareCapabilities.sharpness.min}
+                          onChange={(e) => onApplyHardwareSetting('sharpness', Number(e.target.value))}
+                          className="w-full accent-emerald-400 cursor-pointer"
+                        />
+                      </div>
+                    )}
+
+                    {hardwareCapabilities.brightness && (
+                      <div className="space-y-0.5">
+                        <div className="flex justify-between text-[11px]">
+                          <span className="text-slate-300">HW Brightness</span>
+                          <span className="font-mono text-slate-400">{hardwareSettings.brightness ?? '-'}</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={hardwareCapabilities.brightness.min}
+                          max={hardwareCapabilities.brightness.max}
+                          step={hardwareCapabilities.brightness.step}
+                          value={hardwareSettings.brightness ?? hardwareCapabilities.brightness.min}
+                          onChange={(e) => onApplyHardwareSetting('brightness', Number(e.target.value))}
+                          className="w-full accent-emerald-400 cursor-pointer"
+                        />
+                      </div>
+                    )}
+
+                    {hardwareCapabilities.contrast && (
+                      <div className="space-y-0.5">
+                        <div className="flex justify-between text-[11px]">
+                          <span className="text-slate-300">HW Contrast</span>
+                          <span className="font-mono text-slate-400">{hardwareSettings.contrast ?? '-'}</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={hardwareCapabilities.contrast.min}
+                          max={hardwareCapabilities.contrast.max}
+                          step={hardwareCapabilities.contrast.step}
+                          value={hardwareSettings.contrast ?? hardwareCapabilities.contrast.min}
+                          onChange={(e) => onApplyHardwareSetting('contrast', Number(e.target.value))}
+                          className="w-full accent-emerald-400 cursor-pointer"
+                        />
+                      </div>
+                    )}
+
+                    {hardwareCapabilities.saturation && (
+                      <div className="space-y-0.5">
+                        <div className="flex justify-between text-[11px]">
+                          <span className="text-slate-300">HW Saturation</span>
+                          <span className="font-mono text-slate-400">{hardwareSettings.saturation ?? '-'}</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={hardwareCapabilities.saturation.min}
+                          max={hardwareCapabilities.saturation.max}
+                          step={hardwareCapabilities.saturation.step}
+                          value={hardwareSettings.saturation ?? hardwareCapabilities.saturation.min}
+                          onChange={(e) => onApplyHardwareSetting('saturation', Number(e.target.value))}
+                          className="w-full accent-emerald-400 cursor-pointer"
+                        />
+                      </div>
+                    )}
+
+                    {hardwareCapabilities.exposureMode && hardwareCapabilities.exposureMode.length > 0 && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] text-slate-300">Exposure</span>
+                        <div className="flex gap-1">
+                          {hardwareCapabilities.exposureMode.map((mode) => (
+                            <button
+                              key={mode}
+                              type="button"
+                              onClick={() => onApplyHardwareSetting('exposureMode', mode)}
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold border capitalize cursor-pointer ${
+                                hardwareSettings.exposureMode === mode
+                                  ? 'bg-emerald-600 text-white border-emerald-400'
+                                  : 'bg-white/5 text-slate-300 border-white/15 hover:bg-white/10'
+                              }`}
+                            >
+                              {mode === 'continuous' ? 'Auto' : mode}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {hardwareCapabilities.exposureCompensation && (
+                      <div className="space-y-0.5">
+                        <div className="flex justify-between text-[11px]">
+                          <span className="text-slate-300">Exposure Comp</span>
+                          <span className="font-mono text-slate-400">{hardwareSettings.exposureCompensation ?? 0}</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={hardwareCapabilities.exposureCompensation.min}
+                          max={hardwareCapabilities.exposureCompensation.max}
+                          step={hardwareCapabilities.exposureCompensation.step}
+                          value={hardwareSettings.exposureCompensation ?? 0}
+                          onChange={(e) => onApplyHardwareSetting('exposureCompensation', Number(e.target.value))}
+                          className="w-full accent-emerald-400 cursor-pointer"
+                        />
+                      </div>
+                    )}
+
+                    {hardwareCapabilities.whiteBalanceMode && hardwareCapabilities.whiteBalanceMode.length > 0 && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] text-slate-300">White Balance</span>
+                        <div className="flex gap-1">
+                          {hardwareCapabilities.whiteBalanceMode.map((mode) => (
+                            <button
+                              key={mode}
+                              type="button"
+                              onClick={() => onApplyHardwareSetting('whiteBalanceMode', mode)}
+                              className={`px-2 py-0.5 rounded text-[10px] font-bold border capitalize cursor-pointer ${
+                                hardwareSettings.whiteBalanceMode === mode
+                                  ? 'bg-emerald-600 text-white border-emerald-400'
+                                  : 'bg-white/5 text-slate-300 border-white/15 hover:bg-white/10'
+                              }`}
+                            >
+                              {mode === 'continuous' ? 'Auto' : mode}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {hardwareCapabilities.zoom && (
+                      <div className="space-y-0.5">
+                        <div className="flex justify-between text-[11px]">
+                          <span className="text-slate-300">Optical/HW Zoom</span>
+                          <span className="font-mono text-slate-400">{hardwareSettings.zoom ?? hardwareCapabilities.zoom.min}</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={hardwareCapabilities.zoom.min}
+                          max={hardwareCapabilities.zoom.max}
+                          step={hardwareCapabilities.zoom.step}
+                          value={hardwareSettings.zoom ?? hardwareCapabilities.zoom.min}
+                          onChange={(e) => onApplyHardwareSetting('zoom', Number(e.target.value))}
+                          className="w-full accent-emerald-400 cursor-pointer"
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* 5. Live Image Enhancement Controls (Works on Any Camera) */}
+                {onImageAdjustmentsChange && (
+                  <div className="pt-2.5 border-t border-white/15 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-extrabold uppercase tracking-wider text-brand-300 flex items-center space-x-1">
+                        <Sparkles className="w-3 h-3" />
+                        <span>Image Tuning</span>
+                      </span>
+                      {isTunedSoftware && onResetImageAdjustments && (
+                        <button
+                          type="button"
+                          onClick={onResetImageAdjustments}
+                          className="text-[10px] font-semibold text-amber-300 hover:text-amber-200 underline cursor-pointer"
+                        >
+                          Reset
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="space-y-0.5">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-slate-300">Brightness</span>
+                        <span className="font-mono text-slate-400">{imageAdjustments.brightness}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={50}
+                        max={150}
+                        step={2}
+                        value={imageAdjustments.brightness}
+                        onChange={(e) => onImageAdjustmentsChange({ brightness: Number(e.target.value) })}
+                        className="w-full accent-brand-400 cursor-pointer"
+                      />
+                    </div>
+
+                    <div className="space-y-0.5">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-slate-300">Contrast</span>
+                        <span className="font-mono text-slate-400">{imageAdjustments.contrast}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={50}
+                        max={150}
+                        step={2}
+                        value={imageAdjustments.contrast}
+                        onChange={(e) => onImageAdjustmentsChange({ contrast: Number(e.target.value) })}
+                        className="w-full accent-brand-400 cursor-pointer"
+                      />
+                    </div>
+
+                    <div className="space-y-0.5">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-slate-300">Saturation</span>
+                        <span className="font-mono text-slate-400">{imageAdjustments.saturation}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={200}
+                        step={5}
+                        value={imageAdjustments.saturation}
+                        onChange={(e) => onImageAdjustmentsChange({ saturation: Number(e.target.value) })}
+                        className="w-full accent-brand-400 cursor-pointer"
+                      />
+                    </div>
+
+                    <div className="space-y-0.5">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-slate-300">Text Clarity / Sharpen</span>
+                        <span className="font-mono text-slate-400">{imageAdjustments.sharpness}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={5}
+                        value={imageAdjustments.sharpness}
+                        onChange={(e) => onImageAdjustmentsChange({ sharpness: Number(e.target.value) })}
+                        className="w-full accent-brand-400 cursor-pointer"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })()}
 
         {triggerFlash && (
           <div className="absolute inset-0 bg-white z-30 animate-shutter-flash pointer-events-none" />

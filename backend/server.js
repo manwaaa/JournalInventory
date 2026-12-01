@@ -436,8 +436,15 @@ let config = {
   storagePath: DEFAULT_CLIENT_PROFILES.Mustang.storagePath,
   autoOpenExplorer: false,
   soundEnabled: true,
-  imageQuality: 0.95,
-  cameraResolution: '1080p',
+  imageQuality: 0.98,
+  cameraResolution: 'max',
+  cameraCaptureMode: 'still_photo',
+  cameraAdjustments: {
+    brightness: 102,
+    contrast: 108,
+    saturation: 100,
+    sharpness: 35
+  },
   watermarkEnabled: true,
   watermarkStation: 'Station-01',
   blurCheckEnabled: true,
@@ -2333,6 +2340,8 @@ app.post('/api/system/config', (req, res) => {
     soundEnabled, 
     imageQuality, 
     cameraResolution,
+    cameraCaptureMode,
+    cameraAdjustments,
     watermarkEnabled,
     watermarkStation,
     blurCheckEnabled,
@@ -2369,8 +2378,22 @@ app.post('/api/system/config', (req, res) => {
 
   if (autoOpenExplorer !== undefined) config.autoOpenExplorer = Boolean(autoOpenExplorer);
   if (soundEnabled !== undefined) config.soundEnabled = Boolean(soundEnabled);
-  if (imageQuality !== undefined) config.imageQuality = Number(imageQuality);
-  if (cameraResolution !== undefined) config.cameraResolution = cameraResolution;
+  if (imageQuality !== undefined) {
+    const q = Number(imageQuality);
+    if (!Number.isNaN(q)) config.imageQuality = Math.min(1, Math.max(0.5, q));
+  }
+  if (cameraResolution !== undefined) config.cameraResolution = String(cameraResolution);
+  if (cameraCaptureMode === 'still_photo' || cameraCaptureMode === 'stream') {
+    config.cameraCaptureMode = cameraCaptureMode;
+  }
+  if (cameraAdjustments && typeof cameraAdjustments === 'object') {
+    config.cameraAdjustments = {
+      brightness: Number(cameraAdjustments.brightness ?? config.cameraAdjustments?.brightness ?? 100),
+      contrast: Number(cameraAdjustments.contrast ?? config.cameraAdjustments?.contrast ?? 100),
+      saturation: Number(cameraAdjustments.saturation ?? config.cameraAdjustments?.saturation ?? 100),
+      sharpness: Number(cameraAdjustments.sharpness ?? config.cameraAdjustments?.sharpness ?? 0)
+    };
+  }
   if (watermarkEnabled !== undefined) config.watermarkEnabled = Boolean(watermarkEnabled);
   if (watermarkStation !== undefined) config.watermarkStation = String(watermarkStation).trim();
   if (blurCheckEnabled !== undefined) config.blurCheckEnabled = Boolean(blurCheckEnabled);

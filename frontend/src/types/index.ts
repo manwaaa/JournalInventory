@@ -218,6 +218,104 @@ export interface SystemStatus {
   clientProfiles?: Record<string, ClientProfile>;
 }
 
+export type CameraResolutionPreset =
+  | 'max'
+  | '19.5mp'
+  | '16mp'
+  | '12mp'
+  | '4k'
+  | '8mp'
+  | '5.3mp'
+  | '5mp'
+  | '4mp'
+  | '3mp'
+  | '1080p'
+  | '1.9mp'
+  | '1.8mp'
+  | '720p'
+  | 'vga';
+
+export type CameraCaptureMode = 'still_photo' | 'stream';
+
+export interface CameraResolutionOption {
+  id: CameraResolutionPreset;
+  label: string;
+  width: number;
+  height: number;
+  aspect: string;
+  description: string;
+}
+
+export const CAMERA_RESOLUTION_PRESETS: CameraResolutionOption[] = [
+  { id: 'max', label: 'Native Max (Auto - Highest)', width: 5104, height: 3828, aspect: 'Auto', description: 'Automatically locks highest sensor resolution' },
+  { id: '19.5mp', label: '19.5MP 4:3 (5104×3828)', width: 5104, height: 3828, aspect: '4:3', description: 'CZUR Ultra HD Full Sensor' },
+  { id: '16mp', label: '15.9MP 4:3 (4608×3456)', width: 4608, height: 3456, aspect: '4:3', description: 'CZUR High Detail 4:3' },
+  { id: '12mp', label: '12.0MP 4:3 (4000×3000)', width: 4000, height: 3000, aspect: '4:3', description: '4:3 Document 12MP' },
+  { id: '4k', label: '8.3MP 16:9 4K (3840×2160)', width: 3840, height: 2160, aspect: '16:9', description: '16:9 4K Ultra HD' },
+  { id: '8mp', label: '8.0MP 4:3 (3264×2448)', width: 3264, height: 2448, aspect: '4:3', description: '4:3 Document 8MP' },
+  { id: '5.3mp', label: '5.3MP 16:9 (3072×1728)', width: 3072, height: 1728, aspect: '16:9', description: 'CZUR Widescreen HD (Windows Default)' },
+  { id: '5mp', label: '5.0MP 4:3 (2592×1944)', width: 2592, height: 1944, aspect: '4:3', description: '4:3 Balanced Speed & Clarity' },
+  { id: '4mp', label: '4.0MP 4:3 (2304×1728)', width: 2304, height: 1728, aspect: '4:3', description: '4:3 Compact Document' },
+  { id: '3mp', label: '3.0MP 16:9 (2304×1296)', width: 2304, height: 1296, aspect: '16:9', description: '16:9 Widescreen 3MP' },
+  { id: '1080p', label: '2.1MP 16:9 (1920×1080)', width: 1920, height: 1080, aspect: '16:9', description: '16:9 Full HD' },
+  { id: '1.9mp', label: '1.9MP 4:3 (1600×1200)', width: 1600, height: 1200, aspect: '4:3', description: '4:3 UXGA' },
+  { id: '1.8mp', label: '1.8MP 4:3 (1536×1152)', width: 1536, height: 1152, aspect: '4:3', description: '4:3 Standard' },
+  { id: '720p', label: '0.9MP 16:9 (1280×720)', width: 1280, height: 720, aspect: '16:9', description: '16:9 Fast Preview' },
+  { id: 'vga', label: '0.3MP 4:3 (640×480)', width: 640, height: 480, aspect: '4:3', description: '4:3 Low Bandwidth' }
+];
+
+export interface CameraNumericRange {
+  min: number;
+  max: number;
+  step: number;
+}
+
+export interface CameraHardwareCapabilities {
+  width?: CameraNumericRange;
+  height?: CameraNumericRange;
+  brightness?: CameraNumericRange;
+  contrast?: CameraNumericRange;
+  saturation?: CameraNumericRange;
+  sharpness?: CameraNumericRange;
+  zoom?: CameraNumericRange;
+  exposureTime?: CameraNumericRange;
+  exposureCompensation?: CameraNumericRange;
+  colorTemperature?: CameraNumericRange;
+  focusDistance?: CameraNumericRange;
+  exposureMode?: string[];
+  focusMode?: string[];
+  whiteBalanceMode?: string[];
+}
+
+export interface CameraHardwareSettings {
+  brightness?: number;
+  contrast?: number;
+  saturation?: number;
+  sharpness?: number;
+  zoom?: number;
+  exposureTime?: number;
+  exposureCompensation?: number;
+  colorTemperature?: number;
+  focusDistance?: number;
+  exposureMode?: string;
+  focusMode?: string;
+  whiteBalanceMode?: string;
+}
+
+export interface CameraImageAdjustments {
+  brightness: number; // 50 - 150 (default 100)
+  contrast: number;   // 50 - 150 (default 100)
+  saturation: number; // 0 - 200 (default 100)
+  sharpness: number;  // 0 - 100 (default 0)
+}
+
+export const DEFAULT_CAMERA_ADJUSTMENTS: CameraImageAdjustments = {
+  brightness: 100,
+  contrast: 100,
+  saturation: 100,
+  sharpness: 0
+};
+
 export interface SystemConfig {
   activeClient?: string;
   clientProfiles?: Record<string, ClientProfile>;
@@ -226,6 +324,8 @@ export interface SystemConfig {
   soundEnabled: boolean;
   imageQuality: number;
   cameraResolution: string;
+  cameraCaptureMode?: CameraCaptureMode;
+  cameraAdjustments?: CameraImageAdjustments;
   watermarkEnabled?: boolean;
   watermarkStation?: string;
   blurCheckEnabled?: boolean;

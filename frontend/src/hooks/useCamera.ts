@@ -1,18 +1,120 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { CameraDevice } from '../types';
-import { calculateSharpnessScore, isImageBlurry } from '../utils/imageQuality';
+import {
+  CameraDevice,
+  CameraResolutionPreset,
+  CameraCaptureMode,
+  CAMERA_RESOLUTION_PRESETS,
+  CameraHardwareCapabilities,
+  CameraHardwareSettings,
+  CameraImageAdjustments,
+  DEFAULT_CAMERA_ADJUSTMENTS,
+  CameraNumericRange
+} from '../types';
+import { calculateSharpnessScore, isImageBlurry, applySharpnessBoost } from '../utils/imageQuality';
 import { drawAuditWatermark, WatermarkOptions } from '../utils/watermark';
 
 export interface CaptureOptions {
   quality?: number;
   watermark?: WatermarkOptions | null;
   checkBlur?: boolean;
+  captureMode?: CameraCaptureMode;
+  adjustments?: CameraImageAdjustments;
 }
 
 export interface CaptureResult {
   base64Data: string;
   sharpnessScore: number;
   isBlurry: boolean;
+  capturedWidth?: number;
+  capturedHeight?: number;
+  usedStillPhoto?: boolean;
+}
+
+function getResolutionConstraints(
+  preset: string,
+  useExact: boolean = false
+): { width: { ideal?: number; exact?: number }; height: { ideal?: number; exact?: number } } {
+  if (preset === 'max') {
+    // Request an upper-bound 4:3 ideal so Chromium's constraint solver picks the true highest native sensor mode
+    return {
+      width: { ideal: 8192 },
+      height: { ideal: 6144 }
+    };
+  }
+  const found = CAMERA_RESOLUTION_PRESETS.find((p) => p.id === preset);
+  if (found) {
+    return useExact
+      ? { width: { exact: found.width }, height: { exact: found.height } }
+      : { width: { ideal: found.width }, height: { ideal: found.height } };
+  }
+  return {
+    width: { ideal: 8192 },
+    height: { ideal: 6144 }
+  };
+}
+
+function extractNumericRange(cap: any): CameraNumericRange | undefined {
+  if (!cap || typeof cap.min !== 'number' || typeof cap.max !== 'number') return undefined;
+  return {
+    min: cap.min,
+    max: cap.max,
+    step: typeof cap.step === 'number' && cap.step > 0 ? cap.step : 1
+  };
+}
+
+function extractHardwareCapabilities(raw: any): CameraHardwareCapabilities {
+  if (!raw || typeof raw !== 'object') return {};
+  const caps: CameraHardwareCapabilities = {};
+  const numericKeys: (keyof CameraHardwareCapabilities)[] = [
+    'width',
+    'height',
+    'brightness',
+    'contrast',
+    'saturation',
+    'sharpness',
+    'zoom',
+    'exposureTime',
+    'exposureCompensation',
+    'colorTemperature',
+    'focusDistance'
+  ];
+
+  for (const key of numericKeys) {
+    const range = extractNumericRange(raw[key]);
+    if (range) {
+      (caps as any)[key] = range;
+    }
+  }
+
+  if (Array.isArray(raw.exposureMode) && raw.exposureMode.length > 0) {
+    caps.exposureMode = raw.exposureMode;
+  }
+  if (Array.isArray(raw.focusMode) && raw.focusMode.length > 0) {
+    caps.focusMode = raw.focusMode;
+  }
+  if (Array.isArray(raw.whiteBalanceMode) && raw.whiteBalanceMode.length > 0) {
+    caps.whiteBalanceMode = raw.whiteBalanceMode;
+  }
+
+  return caps;
+}
+
+function extractHardwareSettings(raw: any): CameraHardwareSettings {
+  if (!raw || typeof raw !== 'object') return {};
+  return {
+    brightness: typeof raw.brightness === 'number' ? raw.brightness : undefined,
+    contrast: typeof raw.contrast === 'number' ? raw.contrast : undefined,
+    saturation: typeof raw.saturation === 'number' ? raw.saturation : undefined,
+    sharpness: typeof raw.sharpness === 'number' ? raw.sharpness : undefined,
+    zoom: typeof raw.zoom === 'number' ? raw.zoom : undefined,
+    exposureTime: typeof raw.exposureTime === 'number' ? raw.exposureTime : undefined,
+    exposureCompensation: typeof raw.exposureCompensation === 'number' ? raw.exposureCompensation : undefined,
+    colorTemperature: typeof raw.colorTemperature === 'number' ? raw.colorTemperature : undefined,
+    focusDistance: typeof raw.focusDistance === 'number' ? raw.focusDistance : undefined,
+    exposureMode: typeof raw.exposureMode === 'string' ? raw.exposureMode : undefined,
+    focusMode: typeof raw.focusMode === 'string' ? raw.focusMode : undefined,
+    whiteBalanceMode: typeof raw.whiteBalanceMode === 'string' ? raw.whiteBalanceMode : undefined
+  };
 }
 
 export function useCamera() {
@@ -26,7 +128,31 @@ export function useCamera() {
   });
   const [isStreaming, setIsStreaming] = useState<boolean>(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
-  const [resolution, setResolution] = useState<{ width: number; height: number }>({ width: 1920, height: 1080 });
+  const [resolution, setResolution] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
+  const [photoMaxResolution, setPhotoMaxResolution] = useState<{ width: number; height: number } | null>(null);
+
+  // Camera Quality, Resolution & Capture Mode Configuration
+  const [resolutionPreset, setResolutionPresetState] = useState<CameraResolutionPreset>(() => {
+    const saved = localStorage.getItem('journal_camera_resolution');
+    return (saved as CameraResolutionPreset) || 'max';
+  });
+  const [captureMode, setCaptureModeState] = useState<CameraCaptureMode>(() => {
+    const saved = localStorage.getItem('journal_camera_capture_mode');
+    return saved === 'stream' ? 'stream' : 'still_photo';
+  });
+  const [imageAdjustments, setImageAdjustmentsState] = useState<CameraImageAdjustments>(() => {
+    try {
+      const saved = localStorage.getItem('journal_camera_adjustments');
+      if (saved) {
+        return { ...DEFAULT_CAMERA_ADJUSTMENTS, ...JSON.parse(saved) };
+      }
+    } catch (e) {}
+    return { ...DEFAULT_CAMERA_ADJUSTMENTS };
+  });
+
+  // Live Hardware UVC Capabilities & Current Settings
+  const [hardwareCapabilities, setHardwareCapabilities] = useState<CameraHardwareCapabilities>({});
+  const [hardwareSettings, setHardwareSettings] = useState<CameraHardwareSettings>({});
 
   // Dual Camera Configuration
   const [boxCameraDeviceId, setBoxCameraDeviceIdState] = useState<string>(() => {
@@ -128,6 +254,40 @@ export function useCamera() {
   const cameraErrorRef = useRef<string | null>(cameraError);
   cameraErrorRef.current = cameraError;
 
+  const resolutionPresetRef = useRef<CameraResolutionPreset>(resolutionPreset);
+  resolutionPresetRef.current = resolutionPreset;
+
+  const captureModeRef = useRef<CameraCaptureMode>(captureMode);
+  captureModeRef.current = captureMode;
+
+  const imageAdjustmentsRef = useRef<CameraImageAdjustments>(imageAdjustments);
+  imageAdjustmentsRef.current = imageAdjustments;
+
+  const photoMaxResolutionRef = useRef<{ width: number; height: number } | null>(photoMaxResolution);
+  photoMaxResolutionRef.current = photoMaxResolution;
+
+  const setCaptureMode = useCallback((mode: CameraCaptureMode) => {
+    setCaptureModeState(mode);
+    captureModeRef.current = mode;
+    localStorage.setItem('journal_camera_capture_mode', mode);
+  }, []);
+
+  const setImageAdjustments = useCallback((next: Partial<CameraImageAdjustments> | CameraImageAdjustments) => {
+    setImageAdjustmentsState((prev) => {
+      const merged = { ...prev, ...next };
+      imageAdjustmentsRef.current = merged;
+      localStorage.setItem('journal_camera_adjustments', JSON.stringify(merged));
+      return merged;
+    });
+  }, []);
+
+  const resetImageAdjustments = useCallback(() => {
+    const reset = { ...DEFAULT_CAMERA_ADJUSTMENTS };
+    setImageAdjustmentsState(reset);
+    imageAdjustmentsRef.current = reset;
+    localStorage.setItem('journal_camera_adjustments', JSON.stringify(reset));
+  }, []);
+
   // Load available video devices
   const updateDeviceList = useCallback(async () => {
     try {
@@ -141,7 +301,7 @@ export function useCamera() {
           deviceId: d.deviceId,
           label: d.label || `Camera ${index + 1}`
         }));
-      
+
       setDevices(videoDevs);
 
       if (videoDevs.length > 0) {
@@ -203,8 +363,8 @@ export function useCamera() {
     setIsStreaming(true);
   }, []);
 
-  // Start camera stream
-  const startCamera = useCallback(async (deviceId?: string) => {
+  // Start camera stream with configured resolution preset & hardware capability probing
+  const startCamera = useCallback(async (deviceId?: string, overridePreset?: CameraResolutionPreset) => {
     const requestId = ++activeRequestId.current;
     setCameraError(null);
     setIsTorchOn(false);
@@ -217,33 +377,38 @@ export function useCamera() {
       streamRef.current = null;
     }
 
+    const preset = overridePreset || resolutionPresetRef.current || 'max';
+    const exactResConstraints = getResolutionConstraints(preset, true);
+    const idealResConstraints = getResolutionConstraints(preset, false);
+
     try {
-      const constraints: MediaStreamConstraints = {
-        audio: false,
-        video: {
-          deviceId: deviceId ? { exact: deviceId } : undefined,
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
-          facingMode: { ideal: 'environment' }
-        }
-      };
+      const devicePart = deviceId ? { deviceId: { exact: deviceId } } : { facingMode: { ideal: 'environment' } };
 
       let stream: MediaStream;
       try {
-        stream = await navigator.mediaDevices.getUserMedia(constraints);
-      } catch (exactErr) {
-        // Fallback to any camera if exact deviceId failed
-        if (deviceId) {
-          console.warn(`Exact camera ${deviceId} failed, falling back to default camera...`);
+        // 1. Try exact WxH on selected camera first so Chromium doesn't silently downgrade 19.5MP/5.3MP to 1080p
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: { ...devicePart, ...exactResConstraints }
+        });
+      } catch (exactResErr) {
+        try {
+          // 2. Fallback to ideal WxH on the SAME selected camera
           stream = await navigator.mediaDevices.getUserMedia({
             audio: false,
-            video: {
-              width: { ideal: 1920 },
-              height: { ideal: 1080 }
-            }
+            video: { ...devicePart, ...idealResConstraints }
           });
-        } else {
-          throw exactErr;
+        } catch (sameDeviceErr) {
+          // 3. Last resort: fallback to default camera if selected deviceId is disconnected/unavailable
+          if (deviceId) {
+            console.warn(`Exact camera ${deviceId} failed, falling back to default camera...`);
+            stream = await navigator.mediaDevices.getUserMedia({
+              audio: false,
+              video: { ...idealResConstraints }
+            });
+          } else {
+            throw sameDeviceErr;
+          }
         }
       }
 
@@ -253,21 +418,138 @@ export function useCamera() {
         return;
       }
 
+      let videoTrack = stream.getVideoTracks()[0];
+
+      // Inspect capabilities & upgrade to true native max sensor resolution when preset is 'max'
+      let rawCaps: any = null;
+      try {
+        rawCaps = (videoTrack as any)?.getCapabilities?.() || null;
+      } catch (e) {}
+
+      if (preset === 'max' && videoTrack && rawCaps?.width?.max && rawCaps?.height?.max) {
+        const curSettings = videoTrack.getSettings();
+        const curPixels = (curSettings.width || 0) * (curSettings.height || 0);
+        const maxPixels = rawCaps.width.max * rawCaps.height.max;
+
+        if (maxPixels > curPixels) {
+          let upgraded = false;
+          try {
+            await videoTrack.applyConstraints({
+              width: { exact: rawCaps.width.max },
+              height: { exact: rawCaps.height.max }
+            });
+            const afterSettings = videoTrack.getSettings();
+            if ((afterSettings.width || 0) * (afterSettings.height || 0) > curPixels) {
+              upgraded = true;
+            }
+          } catch (upgradeErr) {
+            console.warn('[useCamera] Native max applyConstraints fallback:', upgradeErr);
+          }
+
+          // Windows UVC/MediaFoundation often keeps the initial pin unless stream is reopened at exact max dimensions
+          if (!upgraded) {
+            const devIdToReopen = deviceId || curSettings.deviceId;
+            try {
+              stream.getTracks().forEach((t) => t.stop());
+              let reopened: MediaStream;
+              try {
+                reopened = await navigator.mediaDevices.getUserMedia({
+                  audio: false,
+                  video: {
+                    ...(devIdToReopen ? { deviceId: { exact: devIdToReopen } } : {}),
+                    width: { exact: rawCaps.width.max },
+                    height: { exact: rawCaps.height.max }
+                  }
+                });
+              } catch (exactReopenErr) {
+                reopened = await navigator.mediaDevices.getUserMedia({
+                  audio: false,
+                  video: {
+                    ...(devIdToReopen ? { deviceId: { exact: devIdToReopen } } : {}),
+                    width: { ideal: rawCaps.width.max },
+                    height: { ideal: rawCaps.height.max }
+                  }
+                });
+              }
+              if (requestId !== activeRequestId.current) {
+                reopened.getTracks().forEach((t) => t.stop());
+                return;
+              }
+              stream = reopened;
+              videoTrack = stream.getVideoTracks()[0];
+              rawCaps = (videoTrack as any)?.getCapabilities?.() || rawCaps;
+            } catch (reopenErr) {
+              console.warn('[useCamera] Reopen at max resolution failed:', reopenErr);
+            }
+          }
+        }
+      }
+
+      // Restore any saved per-device UVC hardware tuning constraints
+      const effectiveDeviceId = deviceId || videoTrack?.getSettings()?.deviceId || '';
+      if (effectiveDeviceId && videoTrack) {
+        try {
+          const savedHwRaw = localStorage.getItem(`journal_cam_hw_${effectiveDeviceId}`);
+          if (savedHwRaw) {
+            const savedHw = JSON.parse(savedHwRaw) as CameraHardwareSettings;
+            const advConstraints: Record<string, any>[] = [];
+            for (const [k, v] of Object.entries(savedHw)) {
+              if (v !== undefined && rawCaps && k in rawCaps) {
+                advConstraints.push({ [k]: v });
+              }
+            }
+            if (advConstraints.length > 0) {
+              await (videoTrack as any).applyConstraints({ advanced: advConstraints });
+            }
+          }
+        } catch (hwRestoreErr) {
+          console.warn('[useCamera] Could not restore saved UVC hardware settings:', hwRestoreErr);
+        }
+      }
+
+      if (requestId !== activeRequestId.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+
       streamRef.current = stream;
       attachStreamToVideo(stream);
 
-      const videoTrack = stream.getVideoTracks()[0];
-      const settings = videoTrack?.getSettings();
-      if (settings?.width && settings?.height) {
-        setResolution({ width: settings.width, height: settings.height });
+      const finalSettings = videoTrack?.getSettings();
+      if (finalSettings?.width && finalSettings?.height) {
+        setResolution({ width: finalSettings.width, height: finalSettings.height });
       }
 
-      // Check torch / flashlight support
+      // Probe hardware UVC controls & torch support
       try {
-        const capabilities = (videoTrack as any)?.getCapabilities?.();
-        setHasTorch(Boolean(capabilities && 'torch' in capabilities));
+        const latestCaps = (videoTrack as any)?.getCapabilities?.() || rawCaps;
+        setHasTorch(Boolean(latestCaps && 'torch' in latestCaps));
+        setHardwareCapabilities(extractHardwareCapabilities(latestCaps));
+        setHardwareSettings(extractHardwareSettings(finalSettings));
       } catch (e) {
         setHasTorch(false);
+        setHardwareCapabilities({});
+        setHardwareSettings({});
+      }
+
+      // Probe hardware still-photo capabilities (Windows Camera Photo Pin equivalent)
+      setPhotoMaxResolution(null);
+      if (videoTrack && 'ImageCapture' in window) {
+        try {
+          const ic = new (window as any).ImageCapture(videoTrack);
+          const photoCaps = await Promise.race([
+            ic.getPhotoCapabilities(),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 1000))
+          ]);
+          if (photoCaps?.imageWidth?.max && photoCaps?.imageHeight?.max) {
+            setPhotoMaxResolution({
+              width: photoCaps.imageWidth.max,
+              height: photoCaps.imageHeight.max
+            });
+          }
+        } catch (icErr) {
+          // Camera does not support still-photo capabilities; stream mode handles capture cleanly
+        }
       }
 
       await updateDeviceList();
@@ -284,6 +566,75 @@ export function useCamera() {
       }
     }
   }, [attachStreamToVideo, updateDeviceList]);
+
+  // Change active resolution preset and restart camera stream to apply it
+  const setResolutionPreset = useCallback((preset: CameraResolutionPreset) => {
+    setResolutionPresetState(preset);
+    resolutionPresetRef.current = preset;
+    localStorage.setItem('journal_camera_resolution', preset);
+    startCamera(selectedDeviceIdRef.current, preset);
+  }, [startCamera]);
+
+  // Apply a live UVC hardware constraint (sharpness, brightness, contrast, focus, exposure, etc.)
+  const applyHardwareSetting = useCallback(async (
+    key: keyof CameraHardwareSettings,
+    value: number | string
+  ) => {
+    const stream = streamRef.current;
+    const videoTrack = stream?.getVideoTracks()[0];
+    if (!videoTrack) return false;
+
+    const devId = selectedDeviceIdRef.current || videoTrack.getSettings()?.deviceId || '';
+
+    // Optimistic UI update
+    setHardwareSettings((prev) => {
+      const next = { ...prev, [key]: value };
+      if (devId) {
+        try {
+          localStorage.setItem(`journal_cam_hw_${devId}`, JSON.stringify(next));
+        } catch (e) {}
+      }
+      return next;
+    });
+
+    try {
+      await (videoTrack as any).applyConstraints({
+        advanced: [{ [key]: value }]
+      });
+      const updated = videoTrack.getSettings();
+      setHardwareSettings(extractHardwareSettings(updated));
+      return true;
+    } catch (err) {
+      console.warn(`[useCamera] Hardware constraint "${String(key)}" failed:`, err);
+      try {
+        setHardwareSettings(extractHardwareSettings(videoTrack.getSettings()));
+      } catch (e) {}
+      return false;
+    }
+  }, []);
+
+  // Reset UVC hardware controls for current camera back to driver defaults
+  const resetHardwareSettings = useCallback(async () => {
+    const devId = selectedDeviceIdRef.current;
+    if (devId) {
+      localStorage.removeItem(`journal_cam_hw_${devId}`);
+    }
+    const stream = streamRef.current;
+    const videoTrack = stream?.getVideoTracks()[0];
+    if (videoTrack) {
+      try {
+        const caps = (videoTrack as any)?.getCapabilities?.();
+        const resetAdv: Record<string, any>[] = [];
+        if (caps?.exposureMode?.includes('continuous')) resetAdv.push({ exposureMode: 'continuous' });
+        if (caps?.focusMode?.includes('continuous')) resetAdv.push({ focusMode: 'continuous' });
+        if (caps?.whiteBalanceMode?.includes('continuous')) resetAdv.push({ whiteBalanceMode: 'continuous' });
+        if (resetAdv.length > 0) {
+          await (videoTrack as any).applyConstraints({ advanced: resetAdv });
+        }
+      } catch (e) {}
+    }
+    await startCamera(devId);
+  }, [startCamera]);
 
   // Switch camera
   const switchCamera = useCallback((newDeviceId: string) => {
@@ -334,7 +685,7 @@ export function useCamera() {
   // Quick switch toggle between Box Camera (Cam 1) and Book Camera (Cam 2)
   const quickSwitchCamera = useCallback(() => {
     if (devices.length < 2) return;
-    
+
     // If currently on box camera, switch to book camera; otherwise switch to box camera
     if (selectedDeviceId === boxCameraDeviceId && bookCameraDeviceId) {
       switchCamera(bookCameraDeviceId);
@@ -382,49 +733,43 @@ export function useCamera() {
     }
   }, [isTorchOn]);
 
-  // Capture snapshot to Base64 JPEG with optional watermark and blur evaluation
-  const captureSnapshot = useCallback((options?: number | CaptureOptions): CaptureResult | null => {
-    if (!videoRef.current || !isStreaming) return null;
-    const video = videoRef.current;
+  // Process a raw video element or full-res ImageBitmap into a watermarked, tuned JPEG
+  const renderSourceToCaptureResult = useCallback((
+    source: CanvasImageSource,
+    srcWidth: number,
+    srcHeight: number,
+    opts: CaptureOptions,
+    usedStillPhoto: boolean
+  ): CaptureResult | null => {
+    const quality = Math.min(1, Math.max(0.5, opts.quality ?? 0.95));
+    const adj = opts.adjustments || imageAdjustmentsRef.current || DEFAULT_CAMERA_ADJUSTMENTS;
 
-    // Check video readiness & genuine dimensions
-    if (
-      video.readyState < 2 || 
-      !video.videoWidth || 
-      !video.videoHeight || 
-      video.videoWidth < 20 || 
-      video.videoHeight < 20 ||
-      video.paused ||
-      video.ended
-    ) {
-      console.warn('[useCamera] Camera frame not ready yet (readyState: ' + video.readyState + ', dimensions: ' + video.videoWidth + 'x' + video.videoHeight + ')');
-      return null;
-    }
-
-    const opts: CaptureOptions = typeof options === 'number' 
-      ? { quality: options } 
-      : (options || { quality: 0.95 });
-
-    const quality = opts.quality ?? 0.95;
     const canvas = document.createElement('canvas');
-
-    // If rotated 90 or 270 degrees, swap canvas dimensions
     const isSwapped = rotation === 90 || rotation === 270;
-    canvas.width = isSwapped ? video.videoHeight : video.videoWidth;
-    canvas.height = isSwapped ? video.videoWidth : video.videoHeight;
+    canvas.width = isSwapped ? srcHeight : srcWidth;
+    canvas.height = isSwapped ? srcWidth : srcHeight;
 
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) return null;
 
-    // Apply rotation & flip transformations centered on canvas
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+
+    const hasCssFilter =
+      adj.brightness !== 100 || adj.contrast !== 100 || adj.saturation !== 100;
+
     ctx.save();
+    if (hasCssFilter) {
+      ctx.filter = `brightness(${adj.brightness}%) contrast(${adj.contrast}%) saturate(${adj.saturation}%)`;
+    }
     ctx.translate(canvas.width / 2, canvas.height / 2);
     ctx.rotate((rotation * Math.PI) / 180);
     ctx.scale(flipHorizontal ? -1 : 1, flipVertical ? -1 : 1);
-    ctx.drawImage(video, -video.videoWidth / 2, -video.videoHeight / 2, video.videoWidth, video.videoHeight);
+    ctx.drawImage(source, -srcWidth / 2, -srcHeight / 2, srcWidth, srcHeight);
     ctx.restore();
+    ctx.filter = 'none';
 
-    // Verify canvas is not completely black/empty
+    // Verify frame is not completely black/empty
     try {
       const sample = ctx.getImageData(0, 0, Math.min(canvas.width, 80), Math.min(canvas.height, 80)).data;
       let nonZero = 0;
@@ -433,30 +778,149 @@ export function useCamera() {
           nonZero++;
         }
       }
-      if (nonZero === 0 && video.readyState < 4) {
-        console.warn('[useCamera] Video frame is completely blank/black, skipping capture until live frame renders.');
+      if (nonZero === 0) {
+        console.warn('[useCamera] Captured frame is completely blank/black.');
         return null;
       }
     } catch (e) {}
 
-    // Calculate sharpness score before watermark (to measure genuine frame sharpness)
+    // Measure genuine frame sharpness before optional clarity boost & watermark
     const sharpnessScore = calculateSharpnessScore(canvas);
     const blurry = isImageBlurry(sharpnessScore);
+
+    // Optional software clarity / unsharp-mask boost for crisp document text
+    if (adj.sharpness > 0) {
+      applySharpnessBoost(canvas, adj.sharpness);
+    }
 
     // Apply audit watermark overlay if provided
     if (opts.watermark) {
       drawAuditWatermark(canvas, opts.watermark);
     }
 
-    // Convert to high-quality JPEG
     const base64Data = canvas.toDataURL('image/jpeg', quality);
 
     return {
       base64Data,
       sharpnessScore,
-      isBlurry: blurry
+      isBlurry: blurry,
+      capturedWidth: canvas.width,
+      capturedHeight: canvas.height,
+      usedStillPhoto
     };
-  }, [isStreaming, rotation, flipHorizontal, flipVertical]);
+  }, [rotation, flipHorizontal, flipVertical]);
+
+  // Capture high-resolution snapshot (uses hardware ImageCapture still-photo pin when enabled, with seamless video fallback)
+  const captureSnapshot = useCallback(async (options?: number | CaptureOptions): Promise<CaptureResult | null> => {
+    if (!videoRef.current || !isStreaming) return null;
+    const video = videoRef.current;
+
+    const opts: CaptureOptions = typeof options === 'number'
+      ? { quality: options }
+      : (options || { quality: 0.95 });
+
+    const effectiveMode = opts.captureMode || captureModeRef.current || 'still_photo';
+
+    // 1. Try Hardware Still Photo (ImageCapture.takePhoto) if enabled — matches Windows Camera App still-image pin quality
+    if (effectiveMode === 'still_photo' && streamRef.current && 'ImageCapture' in window) {
+      const videoTrack = streamRef.current.getVideoTracks()[0];
+      if (videoTrack && videoTrack.readyState === 'live') {
+        try {
+          const imageCapture = new (window as any).ImageCapture(videoTrack);
+          const photoSettings: Record<string, number> = {};
+
+          const preset = resolutionPresetRef.current;
+          const maxPhoto = photoMaxResolutionRef.current;
+          if (preset === 'max' && maxPhoto) {
+            photoSettings.imageWidth = maxPhoto.width;
+            photoSettings.imageHeight = maxPhoto.height;
+          } else {
+            const presetObj = CAMERA_RESOLUTION_PRESETS.find((p) => p.id === preset);
+            if (presetObj && maxPhoto) {
+              photoSettings.imageWidth = Math.min(presetObj.width, maxPhoto.width);
+              photoSettings.imageHeight = Math.min(presetObj.height, maxPhoto.height);
+            }
+          }
+
+          const takePhotoWithFallback = async (): Promise<Blob> => {
+            try {
+              return await Promise.race([
+                imageCapture.takePhoto(Object.keys(photoSettings).length > 0 ? photoSettings : undefined),
+                new Promise<never>((_, reject) =>
+                  setTimeout(() => reject(new Error('takePhoto timeout')), 2500)
+                )
+              ]);
+            } catch (paramErr) {
+              if (Object.keys(photoSettings).length > 0) {
+                // Retry with no explicit dimensions in case driver rejects photoSettings object
+                return await Promise.race([
+                  imageCapture.takePhoto(),
+                  new Promise<never>((_, reject) =>
+                    setTimeout(() => reject(new Error('takePhoto retry timeout')), 2500)
+                  )
+                ]);
+              }
+              throw paramErr;
+            }
+          };
+
+          const blob: Blob = await takePhotoWithFallback();
+
+          if (blob && blob.size > 1024) {
+            const bitmap = await createImageBitmap(blob);
+            try {
+              const streamPixels = (video.videoWidth || 0) * (video.videoHeight || 0);
+              const stillPixels = bitmap.width * bitmap.height;
+
+              // Never allow a lower-resolution UVC still pin to downgrade a higher-resolution live video stream
+              if (bitmap.width >= 20 && bitmap.height >= 20 && stillPixels >= streamPixels) {
+                const stillResult = renderSourceToCaptureResult(
+                  bitmap,
+                  bitmap.width,
+                  bitmap.height,
+                  opts,
+                  true
+                );
+                if (stillResult) {
+                  return stillResult;
+                }
+              } else if (stillPixels < streamPixels) {
+                console.info(
+                  `[useCamera] Still photo (${bitmap.width}x${bitmap.height}) is smaller than live stream (${video.videoWidth}x${video.videoHeight}); using higher-res stream frame.`
+                );
+              }
+            } finally {
+              bitmap.close();
+            }
+          }
+        } catch (stillErr) {
+          console.warn('[useCamera] Still-photo capture fallback to live stream frame:', stillErr);
+        }
+      }
+    }
+
+    // 2. Fallback / Stream Mode: Capture full frame directly from live high-res video stream
+    if (
+      video.readyState < 2 ||
+      !video.videoWidth ||
+      !video.videoHeight ||
+      video.videoWidth < 20 ||
+      video.videoHeight < 20 ||
+      video.paused ||
+      video.ended
+    ) {
+      console.warn('[useCamera] Camera frame not ready yet (readyState: ' + video.readyState + ', dimensions: ' + video.videoWidth + 'x' + video.videoHeight + ')');
+      return null;
+    }
+
+    return renderSourceToCaptureResult(
+      video,
+      video.videoWidth,
+      video.videoHeight,
+      opts,
+      false
+    );
+  }, [isStreaming, renderSourceToCaptureResult]);
 
   // Initialize / switch camera when selectedDeviceId changes
   useEffect(() => {
@@ -499,6 +963,12 @@ export function useCamera() {
     isStreaming,
     cameraError,
     resolution,
+    photoMaxResolution,
+    resolutionPreset,
+    captureMode,
+    imageAdjustments,
+    hardwareCapabilities,
+    hardwareSettings,
     rotation,
     flipHorizontal,
     flipVertical,
@@ -514,6 +984,12 @@ export function useCamera() {
     setBoxCameraDeviceId,
     setBookCameraDeviceId,
     setAutoSwitchCamera,
+    setResolutionPreset,
+    setCaptureMode,
+    setImageAdjustments,
+    resetImageAdjustments,
+    applyHardwareSetting,
+    resetHardwareSettings,
     quickSwitchCamera,
     autoSwitchForStep,
     toggleTorch,
