@@ -740,11 +740,11 @@ export const SearchViewCatalog: React.FC<SearchViewCatalogProps> = ({
             <button
               onClick={handleSyncAllFromPeer}
               disabled={isSyncingPeer}
-              title="Synchronize captured pictures and box photos between PC 1 and PC 2"
+              title="Pull box shots and photos from connected LAN workstations (PC 1–PC 7)"
               className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl text-xs font-bold text-sky-900 bg-gradient-to-b from-sky-50 to-blue-50 hover:from-sky-100 hover:to-blue-100 border border-sky-200/80 transition-all shadow-sm cursor-pointer disabled:opacity-50"
             >
               <Network className={`w-4 h-4 ${isSyncingPeer ? 'animate-spin text-sky-600' : 'text-sky-600'}`} />
-              <span>{isSyncingPeer ? 'Syncing PCs...' : 'Sync PC 1 ↔ PC 2'}</span>
+              <span>{isSyncingPeer ? 'Syncing PCs...' : 'Sync LAN PCs'}</span>
             </button>
 
             <button

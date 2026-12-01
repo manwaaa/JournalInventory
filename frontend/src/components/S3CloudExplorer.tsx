@@ -66,6 +66,13 @@ interface S3JournalItem {
   s3Path: string;
   captureDate: string;
   files: Array<{ filename: string; size: number; key: string }>;
+  inspection?: {
+    id: number;
+    finalDisposition: string;
+    releaseForScanning: boolean;
+    checklistPassCount: number;
+    phRemarks: string;
+  } | null;
 }
 
 interface S3ExplorerStats {
@@ -893,7 +900,23 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
 
                         {/* Overall Status */}
                         <td className="py-2.5 px-3 text-center">
-                          {it.allImagesComplete ? (
+                          {it.inspection ? (
+                            <span
+                              title={`DB Physical Inspection (${it.inspection.checklistPassCount}/12): ${it.inspection.finalDisposition}${it.inspection.phRemarks ? ` — ${it.inspection.phRemarks}` : ''}`}
+                              className={`inline-flex items-center space-x-1 px-2.5 py-1 rounded-full text-[11px] font-extrabold border ${
+                                it.inspection.releaseForScanning
+                                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/80 dark:text-emerald-300 border-emerald-300/60 dark:border-emerald-800'
+                                  : 'bg-amber-100 text-amber-800 dark:bg-amber-950/80 dark:text-amber-300 border-amber-300/60 dark:border-amber-800'
+                              }`}
+                            >
+                              {it.inspection.releaseForScanning ? (
+                                <CheckCircle2 className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                              ) : (
+                                <AlertCircle className="w-3 h-3 text-amber-600 dark:text-amber-400" />
+                              )}
+                              <span className="truncate max-w-[140px]">{it.inspection.finalDisposition}</span>
+                            </span>
+                          ) : it.allImagesComplete ? (
                             <span className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-full text-[11px] font-extrabold bg-emerald-100 text-emerald-800 dark:bg-emerald-950/80 dark:text-emerald-300 border border-emerald-300/60 dark:border-emerald-800">
                               <CheckCircle2 className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
                               <span>Ok For Scanning</span>
@@ -925,7 +948,7 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
                           <button
                             onClick={() => setInspectModalItem(it)}
                             className="p-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 dark:bg-slate-800 dark:hover:bg-slate-700 text-brand-700 dark:text-blue-400 transition-colors cursor-pointer"
-                            title="Inspect 7 S3 Images in High Resolution"
+                            title="Inspect S3 Images in High Resolution"
                           >
                             <Eye className="w-4 h-4" />
                           </button>

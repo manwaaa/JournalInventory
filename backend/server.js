@@ -16,8 +16,23 @@ import selfsigned from 'selfsigned';
 import { S3Client, PutObjectCommand, HeadBucketCommand, ListObjectsV2Command, GetObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import XLSX from 'xlsx';
+import {
+  initInspectionDb,
+  getDbInfo,
+  upsertInspection,
+  listInspections,
+  getInspectionsByIsbn,
+  findDuplicateInspections,
+  deleteInspection,
+  recordGeneratedReport,
+  getLatestGeneratedReports,
+  getAuditLogs,
+  CHECKLIST_KEYS,
+  FINAL_DISPOSITIONS
+} from './db/inspectionDb.js';
 
 dotenv.config();
+await initInspectionDb();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -447,9 +462,13 @@ let config = {
   },
   watermarkEnabled: true,
   watermarkStation: 'Station-01',
+  stationName: '',
+  stationRole: 'box_level',
   blurCheckEnabled: true,
   peerSyncEnabled: true,
+  peerSyncMode: 'box_only', // 'box_only' (Option 1: PC 1 & PC 2 sync Box A/B to PC 3-7; each PC uploads own books to S3) | 'full_mirror'
   peerIp: '',
+  peerIps: [],
   peerPort: 3001,
   enforceManifest: false,
   s3Enabled: true,
@@ -503,6 +522,23 @@ if (fs.existsSync(CONFIG_FILE)) {
   try {
     const saved = fs.readJsonSync(CONFIG_FILE);
     config = { ...config, ...saved };
+    if (!Array.isArray(config.peerIps)) {
+      config.peerIps = [];
+    }
+    if (config.peerIp && typeof config.peerIp === 'string' && config.peerIp.trim()) {
+      const legacyAddr = config.peerIp.includes(':')
+        ? config.peerIp.trim()
+        : `${config.peerIp.trim()}:${config.peerPort || 3001}`;
+      if (!config.peerIps.includes(legacyAddr) && !config.peerIps.includes(config.peerIp.trim())) {
+        config.peerIps.push(legacyAddr);
+      }
+    }
+    if (config.peerSyncMode !== 'box_only' && config.peerSyncMode !== 'full_mirror') {
+      config.peerSyncMode = 'box_only';
+    }
+    if (!config.stationRole) {
+      config.stationRole = 'box_level';
+    }
     if (!config.clientProfiles) {
       config.clientProfiles = JSON.parse(JSON.stringify(DEFAULT_CLIENT_PROFILES));
     }
@@ -1142,34 +1178,202 @@ async function cleanupSingleEmptyProofFolder(identifier) {
   } catch (e) {}
 }
 
-// Peer LAN reachability circuit-breaker & auto-discovered peer registry
-let peerLastFailureTime = 0;
-const PEER_FAILURE_COOLDOWN_MS = 5000;
-const discoveredPeers = new Set(); // "ip:port"
+// Per-peer LAN reachability circuit-breaker & multi-PC registry (supports 7+ workstations)
+const PEER_FAILURE_COOLDOWN_MS = 8000;
+const discoveredPeers = new Set(); // "ip:port" (kept for backward compatibility)
+const peerRegistry = new Map();    // "ip:port" -> { address, ip, port, hostname, stationName, stationRole, source, reachable, lastSeen, lastFailure }
+
+function getLocalStationName() {
+  const explicit = (config.stationName || '').trim();
+  if (explicit) return explicit;
+  const wm = (config.watermarkStation || '').trim();
+  if (wm && wm !== 'Station-01') return wm;
+  return os.hostname() || 'Station-01';
+}
+
+function normalizePeerAddr(rawInput, defaultPort = null) {
+  if (!rawInput || typeof rawInput !== 'string') return '';
+  let cleaned = rawInput.trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '').trim();
+  if (!cleaned) return '';
+  const fallbackPort = parseInt(defaultPort || config.peerPort || PORT || 3001, 10) || 3001;
+  let ip = cleaned;
+  let port = fallbackPort;
+  if (cleaned.includes(':')) {
+    const parts = cleaned.split(':');
+    ip = parts[0].trim();
+    const parsedPort = parseInt(parts[1], 10);
+    if (!Number.isNaN(parsedPort) && parsedPort > 0) port = parsedPort;
+  }
+  if (!ip || ip === '127.0.0.1' || ip === 'localhost' || ip === '::1') return '';
+  const myIps = new Set(getNetworkIps().map(i => i.address));
+  if (myIps.has(ip)) return '';
+  return `${ip}:${port}`;
+}
+
+function getManualPeerAddrs() {
+  const set = new Set();
+  if (Array.isArray(config.peerIps)) {
+    for (const raw of config.peerIps) {
+      const addr = normalizePeerAddr(raw, config.peerPort || 3001);
+      if (addr) set.add(addr);
+    }
+  }
+  if (config.peerIp) {
+    const addr = normalizePeerAddr(config.peerIp, config.peerPort || 3001);
+    if (addr) set.add(addr);
+  }
+  return Array.from(set);
+}
+
+function registerPeer(rawAddr, info = {}) {
+  const addr = normalizePeerAddr(rawAddr, info.port || config.peerPort || 3001);
+  if (!addr) return null;
+  const [ip, portStr] = addr.split(':');
+  const port = parseInt(portStr, 10) || 3001;
+  discoveredPeers.add(addr);
+  const existing = peerRegistry.get(addr) || {
+    address: addr,
+    ip,
+    port,
+    hostname: '',
+    stationName: '',
+    stationRole: '',
+    source: info.source || 'udp',
+    reachable: true,
+    lastSeen: Date.now(),
+    lastFailure: 0
+  };
+  const updated = {
+    ...existing,
+    ip,
+    port,
+    hostname: info.hostname || existing.hostname,
+    stationName: info.stationName || existing.stationName,
+    stationRole: info.stationRole || existing.stationRole,
+    source: info.source || existing.source,
+    reachable: info.reachable !== undefined ? Boolean(info.reachable) : existing.reachable,
+    lastSeen: info.touchLastSeen === false ? existing.lastSeen : Date.now(),
+    lastFailure: info.reachable === true ? 0 : existing.lastFailure
+  };
+  peerRegistry.set(addr, updated);
+  return updated;
+}
+
+function isPeerAvailable(peerAddr) {
+  if (!config.peerSyncEnabled || !peerAddr) return false;
+  const entry = peerRegistry.get(peerAddr);
+  if (!entry || entry.lastFailure === 0) return true;
+  return (Date.now() - entry.lastFailure) >= PEER_FAILURE_COOLDOWN_MS;
+}
 
 function isPeerReachable() {
-  if (!config.peerSyncEnabled || !config.peerIp) return false;
-  return (Date.now() - peerLastFailureTime) >= PEER_FAILURE_COOLDOWN_MS;
+  if (!config.peerSyncEnabled) return false;
+  const peers = getAllTargetPeers();
+  if (peers.length === 0) return false;
+  return peers.some(addr => {
+    const entry = peerRegistry.get(addr);
+    return entry ? entry.reachable : false;
+  });
 }
 
-function markPeerSuccess() {
-  peerLastFailureTime = 0;
+function markPeerSuccess(peerAddr = null, info = {}) {
+  const addr = peerAddr ? normalizePeerAddr(peerAddr) : (config.peerIp ? normalizePeerAddr(config.peerIp, config.peerPort) : '');
+  if (!addr) return;
+  registerPeer(addr, { ...info, reachable: true });
 }
 
-function markPeerFailure() {
-  peerLastFailureTime = Date.now();
+function markPeerFailure(peerAddr = null) {
+  const addr = peerAddr ? normalizePeerAddr(peerAddr) : (config.peerIp ? normalizePeerAddr(config.peerIp, config.peerPort) : '');
+  if (!addr) return;
+  const entry = peerRegistry.get(addr) || registerPeer(addr, { reachable: false, touchLastSeen: false });
+  if (entry) {
+    entry.reachable = false;
+    entry.lastFailure = Date.now();
+    peerRegistry.set(addr, entry);
+  }
 }
 
 function getAllTargetPeers() {
   if (!config.peerSyncEnabled) return [];
   const peers = new Set();
-  if (config.peerIp) {
-    peers.add(`${config.peerIp}:${config.peerPort || 3001}`);
+  for (const addr of getManualPeerAddrs()) {
+    peers.add(addr);
   }
   for (const p of discoveredPeers) {
-    peers.add(p);
+    const norm = normalizePeerAddr(p);
+    if (norm) peers.add(norm);
   }
   return Array.from(peers);
+}
+
+// Smart Box Source peers: prioritize PC 1 & PC 2 (box_level / all_in_one / box_spine) and manual peers,
+// and skip peers confirmed to be book_level (PC 3-7) so Book PCs don't waste requests polling each other.
+function getBoxSourcePeers() {
+  if (!config.peerSyncEnabled) return [];
+  const manualSet = new Set(getManualPeerAddrs());
+  const allPeers = getAllTargetPeers();
+  const candidates = allPeers.filter(addr => {
+    const entry = peerRegistry.get(addr);
+    if (!entry) return true;
+    // Always include manually pinned peers unless confirmed strictly book_level? Keep manual peers if role unknown or box-capable
+    if (entry.stationRole === 'book_level' && !manualSet.has(addr)) {
+      return false;
+    }
+    return true;
+  });
+
+  // Sort confirmed box_level stations first, then manual peers, then unknown-role peers
+  candidates.sort((a, b) => {
+    const ea = peerRegistry.get(a);
+    const eb = peerRegistry.get(b);
+    const score = (e, addr) => {
+      if (e?.stationRole === 'box_level') return 0;
+      if (e?.stationRole === 'all_in_one' || e?.stationRole === 'box_spine') return 1;
+      if (manualSet.has(addr)) return 2;
+      return 3;
+    };
+    return score(ea, a) - score(eb, b);
+  });
+
+  return candidates;
+}
+
+function getDetailedPeerList() {
+  const manualSet = new Set(getManualPeerAddrs());
+  const allAddrs = new Set([...manualSet, ...getAllTargetPeers()]);
+  const list = [];
+  for (const addr of allAddrs) {
+    const [ip, portStr] = addr.split(':');
+    const port = parseInt(portStr, 10) || 3001;
+    const entry = peerRegistry.get(addr);
+    const stationRole = entry?.stationRole || '';
+    const isManual = manualSet.has(addr);
+    const isBoxSource = stationRole === 'box_level' || stationRole === 'all_in_one' || stationRole === 'box_spine' || (!stationRole && isManual);
+    list.push({
+      address: addr,
+      ip,
+      port,
+      hostname: entry?.hostname || '',
+      stationName: entry?.stationName || entry?.hostname || ip,
+      stationRole,
+      reachable: entry ? Boolean(entry.reachable) : false,
+      isManual,
+      isBoxSource,
+      lastSeen: entry?.lastSeen || 0
+    });
+  }
+  // Sort: Box Stations first, then reachable, then by stationName/ip
+  list.sort((a, b) => {
+    if (a.isBoxSource !== b.isBoxSource) return a.isBoxSource ? -1 : 1;
+    if (a.reachable !== b.reachable) return a.reachable ? -1 : 1;
+    return (a.stationName || a.ip).localeCompare(b.stationName || b.ip);
+  });
+  return list;
+}
+
+// Seed peerRegistry with any manually saved peerIps on startup
+for (const savedAddr of getManualPeerAddrs()) {
+  registerPeer(savedAddr, { source: 'manual', reachable: false, touchLastSeen: false });
 }
 
 function getLocalHeadersForPeer() {
@@ -1177,7 +1381,9 @@ function getLocalHeadersForPeer() {
   const primaryIp = ips[0]?.address || '';
   return {
     'X-Peer-Ip': primaryIp,
-    'X-Peer-Port': String(PORT)
+    'X-Peer-Port': String(PORT),
+    'X-Peer-Station': getLocalStationName(),
+    'X-Peer-Role': config.stationRole || 'box_level'
   };
 }
 
@@ -1205,17 +1411,28 @@ function setupPeerDiscovery() {
             const peerPort = data.port || 3001;
             const peerAddr = `${senderIp}:${peerPort}`;
             const wasDiscovered = discoveredPeers.has(peerAddr);
-            discoveredPeers.add(peerAddr);
+            registerPeer(peerAddr, {
+              hostname: data.host || '',
+              stationName: data.stationName || data.host || '',
+              stationRole: data.stationRole || '',
+              source: 'udp',
+              reachable: true
+            });
 
             if (!wasDiscovered) {
-              console.log(`[UDP Discovery] Auto-discovered peer workstation: ${peerAddr}`);
+              console.log(`[UDP Discovery] Auto-discovered peer workstation: ${peerAddr} (${data.stationName || data.host || 'PC'} | role=${data.stationRole || 'unknown'})`);
+              broadcastSession('PEER_CONNECTED', {
+                peerIp: senderIp,
+                peerPort,
+                stationName: data.stationName || data.host || '',
+                stationRole: data.stationRole || ''
+              });
             }
 
-            if (!config.peerIp || !isPeerReachable()) {
+            if (!config.peerIp) {
               config.peerIp = senderIp;
               config.peerPort = peerPort;
               saveConfig();
-              broadcastSession('PEER_CONNECTED', { peerIp: senderIp, peerPort });
             }
           }
         }
@@ -1239,7 +1456,9 @@ function setupPeerDiscovery() {
       const beacon = Buffer.from(JSON.stringify({
         app: 'JournalInventory',
         port: PORT,
-        host: os.hostname()
+        host: os.hostname(),
+        stationName: getLocalStationName(),
+        stationRole: config.stationRole || 'box_level'
       }));
       udpSocket.send(beacon, 0, beacon.length, UDP_DISCOVERY_PORT, '255.255.255.255', () => {});
     } catch (e) {}
@@ -1275,24 +1494,36 @@ async function scanLocalSubnetForPeers() {
           fetch(`http://${targetIp}:${PORT}/api/health`, {
             headers: getLocalHeadersForPeer(),
             signal: AbortSignal.timeout(450)
-          }).then(res => {
-            if (res.ok) return targetIp;
-            return null;
+          }).then(async res => {
+            if (!res.ok) return null;
+            const health = await res.json().catch(() => ({}));
+            return { ip: targetIp, health };
           }).catch(() => null)
         );
       }
       const results = await Promise.all(promises);
       for (const r of results) {
-        if (r) {
-          const peerAddr = `${r}:${PORT}`;
-          discoveredPeers.add(peerAddr);
-          foundPeers.push(r);
-          if (!config.peerIp || !isPeerReachable()) {
-            config.peerIp = r;
+        if (r && r.ip) {
+          const peerAddr = `${r.ip}:${PORT}`;
+          registerPeer(peerAddr, {
+            hostname: r.health?.hostname || '',
+            stationName: r.health?.stationName || r.health?.hostname || '',
+            stationRole: r.health?.stationRole || '',
+            source: 'subnet',
+            reachable: true
+          });
+          foundPeers.push(r.ip);
+          if (!config.peerIp) {
+            config.peerIp = r.ip;
             config.peerPort = PORT;
             saveConfig();
-            broadcastSession('PEER_CONNECTED', { peerIp: r, peerPort: PORT });
           }
+          broadcastSession('PEER_CONNECTED', {
+            peerIp: r.ip,
+            peerPort: PORT,
+            stationName: r.health?.stationName || '',
+            stationRole: r.health?.stationRole || ''
+          });
         }
       }
     }
@@ -1307,11 +1538,19 @@ async function scanLocalSubnetForPeers() {
 app.use((req, res, next) => {
   const headerPeerIp = req.headers['x-peer-ip'];
   const headerPeerPort = req.headers['x-peer-port'] || '3001';
+  const headerPeerStation = typeof req.headers['x-peer-station'] === 'string' ? req.headers['x-peer-station'].trim() : '';
+  const headerPeerRole = typeof req.headers['x-peer-role'] === 'string' ? req.headers['x-peer-role'].trim() : '';
+
   if (headerPeerIp && typeof headerPeerIp === 'string') {
     const cleanIp = headerPeerIp.trim();
-    const myIps = new Set(getNetworkIps().map(i => i.address));
-    if (cleanIp && cleanIp !== '127.0.0.1' && cleanIp !== 'localhost' && !myIps.has(cleanIp)) {
-      discoveredPeers.add(`${cleanIp}:${headerPeerPort}`);
+    const peerAddr = normalizePeerAddr(`${cleanIp}:${headerPeerPort}`);
+    if (peerAddr) {
+      registerPeer(peerAddr, {
+        stationName: headerPeerStation || undefined,
+        stationRole: headerPeerRole || undefined,
+        source: 'inbound',
+        reachable: true
+      });
       if (!config.peerIp) {
         config.peerIp = cleanIp;
         config.peerPort = parseInt(headerPeerPort, 10) || 3001;
@@ -1320,9 +1559,9 @@ app.use((req, res, next) => {
     }
   } else if (req.path.startsWith('/api/sync/') || (req.path === '/api/boxes/list' && req.query.all === 'true')) {
     const remote = (req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
-    const myIps = new Set(getNetworkIps().map(i => i.address));
-    if (remote && remote !== '127.0.0.1' && remote !== '::1' && !myIps.has(remote)) {
-      discoveredPeers.add(`${remote}:${config.peerPort || 3001}`);
+    const peerAddr = normalizePeerAddr(`${remote}:${config.peerPort || 3001}`);
+    if (peerAddr) {
+      registerPeer(peerAddr, { source: 'inbound', reachable: true });
       if (!config.peerIp) {
         config.peerIp = remote;
         saveConfig();
@@ -1777,10 +2016,11 @@ app.use('/proofs', (req, res, next) => {
       }
     }
 
-    // If not found locally, transparently fetch from peer PC (e.g. PC 1 / PC 2) over LAN and cache locally
-    const targetPeers = getAllTargetPeers();
+    // If not found locally, transparently fetch from peer PCs (e.g. PC 1 & PC 2) over LAN and cache locally
+    const targetPeers = req.path.startsWith('/_boxes/') ? getBoxSourcePeers() : getAllTargetPeers();
     if (targetPeers.length > 0) {
       for (const peerAddr of targetPeers) {
+        if (!isPeerAvailable(peerAddr)) continue;
         try {
           const peerUrl = `http://${peerAddr}/proofs${req.url}`;
           const peerRes = await fetch(peerUrl, {
@@ -1788,7 +2028,7 @@ app.use('/proofs', (req, res, next) => {
             signal: AbortSignal.timeout(2500)
           }).catch(() => null);
           if (peerRes && peerRes.ok) {
-            markPeerSuccess();
+            markPeerSuccess(peerAddr);
             const buffer = Buffer.from(await peerRes.arrayBuffer());
             if (buffer.length > 100) {
               // Save to local disk so future requests are instant
@@ -2031,6 +2271,8 @@ app.post('/api/manifest/import', async (req, res) => {
           publicationYear: item.publicationYear ? String(item.publicationYear).trim() : '',
           volume: item.volume ? String(item.volume).trim() : '',
           issues: item.issues ? String(item.issues).trim() : '',
+          parts: item.parts !== undefined && item.parts !== null ? String(item.parts).trim() : '',
+          order: item.order ? String(item.order).trim() : '',
           isProcessable: item.isProcessable !== false && String(item.isProcessable).toLowerCase() !== 'false' && String(item.isProcessable).toLowerCase() !== 'no',
           reason: item.reason ? String(item.reason).trim() : '',
           notes: item.notes ? String(item.notes).trim() : '',
@@ -2096,14 +2338,17 @@ app.post('/api/manifest/import', async (req, res) => {
     setImmediate(() => {
       selfHealAllMetadataWithManifest().catch(() => {});
       if (!req.body.isReplication) {
-        for (const peerAddr of getAllTargetPeers()) {
-          fetch(`http://${peerAddr}/api/manifest/import`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...getLocalHeadersForPeer() },
-            body: JSON.stringify({ items, filename, replaceAll, isReplication: true }),
-            signal: AbortSignal.timeout(8000)
-          }).catch(() => {});
-        }
+        const peers = getAllTargetPeers();
+        Promise.allSettled(
+          peers.map(peerAddr =>
+            fetch(`http://${peerAddr}/api/manifest/import`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...getLocalHeadersForPeer() },
+              body: JSON.stringify({ items, filename, replaceAll, isReplication: true }),
+              signal: AbortSignal.timeout(8000)
+            }).catch(() => {})
+          )
+        ).catch(() => {});
       }
     });
 
@@ -2221,13 +2466,18 @@ app.delete('/api/manifest/:id?', (req, res) => {
 // -------------------------------------------------------------
 // System Endpoints
 // -------------------------------------------------------------
-// Health check endpoint for cloud monitoring, Render, and keep-alive services
+// Health check endpoint for cloud monitoring, Render, keep-alive, and Multi-PC LAN Peer Discovery
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'ok',
     uptime: Math.floor(process.uptime()),
     timestamp: new Date().toISOString(),
-    environment: process.env.NODE_ENV || 'development'
+    environment: process.env.NODE_ENV || 'development',
+    hostname: os.hostname(),
+    port: PORT,
+    stationName: getLocalStationName(),
+    stationRole: config.stationRole || 'box_level',
+    peerSyncMode: config.peerSyncMode || 'box_only'
   });
 });
 
@@ -2242,6 +2492,7 @@ app.get('/api/system/status', (req, res) => {
 
   const ips = getNetworkIps();
   const primaryIp = ips[0]?.address || 'localhost';
+  const detailedPeers = getDetailedPeerList();
 
   res.json({
     status: 'online',
@@ -2256,9 +2507,14 @@ app.get('/api/system/status', (req, res) => {
     storagePath: config.storagePath,
     totalCapturedJournals: proofCount,
     watermarkStation: config.watermarkStation || os.hostname(),
+    stationName: getLocalStationName(),
+    stationRole: config.stationRole || 'box_level',
     peerSyncEnabled: Boolean(config.peerSyncEnabled),
+    peerSyncMode: config.peerSyncMode || 'box_only',
     peerIp: config.peerIp || '',
+    peerIps: getManualPeerAddrs(),
     peerPort: config.peerPort || 3001,
+    reachablePeerCount: detailedPeers.filter(p => p.reachable).length,
     manifestItemCount: manifestData.totalCount || 0,
     activeClient: config.activeClient || 'Mustang',
     clientProfiles: config.clientProfiles || DEFAULT_CLIENT_PROFILES
@@ -2344,9 +2600,13 @@ app.post('/api/system/config', (req, res) => {
     cameraAdjustments,
     watermarkEnabled,
     watermarkStation,
+    stationName,
+    stationRole,
     blurCheckEnabled,
     peerSyncEnabled,
+    peerSyncMode,
     peerIp,
+    peerIps,
     peerPort,
     enforceManifest,
     activeClient,
@@ -2396,10 +2656,36 @@ app.post('/api/system/config', (req, res) => {
   }
   if (watermarkEnabled !== undefined) config.watermarkEnabled = Boolean(watermarkEnabled);
   if (watermarkStation !== undefined) config.watermarkStation = String(watermarkStation).trim();
+  if (stationName !== undefined) config.stationName = String(stationName).trim();
+  if (stationRole === 'box_level' || stationRole === 'book_level' || stationRole === 'all_in_one' || stationRole === 'box_spine') {
+    config.stationRole = stationRole;
+  }
   if (blurCheckEnabled !== undefined) config.blurCheckEnabled = Boolean(blurCheckEnabled);
   if (peerSyncEnabled !== undefined) config.peerSyncEnabled = Boolean(peerSyncEnabled);
-  if (peerIp !== undefined) config.peerIp = String(peerIp).trim();
-  if (peerPort !== undefined) config.peerPort = Number(peerPort);
+  if (peerSyncMode === 'box_only' || peerSyncMode === 'full_mirror') {
+    config.peerSyncMode = peerSyncMode;
+  }
+  if (peerPort !== undefined) config.peerPort = Number(peerPort) || 3001;
+  if (Array.isArray(peerIps)) {
+    const normalized = [];
+    for (const raw of peerIps) {
+      const addr = normalizePeerAddr(String(raw || ''), config.peerPort || 3001);
+      if (addr && !normalized.includes(addr)) {
+        normalized.push(addr);
+        registerPeer(addr, { source: 'manual', touchLastSeen: false });
+      }
+    }
+    config.peerIps = normalized;
+    config.peerIp = normalized.length > 0 ? normalized[0].split(':')[0] : '';
+  } else if (peerIp !== undefined) {
+    config.peerIp = String(peerIp).trim();
+    const addr = normalizePeerAddr(config.peerIp, config.peerPort || 3001);
+    if (addr) {
+      if (!Array.isArray(config.peerIps)) config.peerIps = [];
+      if (!config.peerIps.includes(addr)) config.peerIps.push(addr);
+      registerPeer(addr, { source: 'manual', touchLastSeen: false });
+    }
+  }
   if (enforceManifest !== undefined) config.enforceManifest = Boolean(enforceManifest);
   const targetClient = (req.body.client && config.clientProfiles?.[req.body.client]) ? req.body.client : (config.activeClient || 'Mustang');
 
@@ -2430,7 +2716,7 @@ app.post('/api/system/config', (req, res) => {
 
   saveConfig();
   scanAllPendingJournalsForS3().catch(() => {});
-  if (config.peerSyncEnabled && config.peerIp) {
+  if (config.peerSyncEnabled && getBoxSourcePeers().length > 0) {
     syncAllBoxShotsFromPeer().catch(() => {});
   }
   res.json({ success: true, config });
@@ -3953,17 +4239,70 @@ async function loadS3ExplorerData({ targetBucket = 'innoscanjagjx1-s3', basePref
 }
 
 // -------------------------------------------------------------
-// S3 QC & Delivery Certificate Generator (Exact 25-Column Client Standard)
+// Helper: Build structured S3 Photo Paths map from canonical S3 files
+// -------------------------------------------------------------
+function buildS3PhotoPathsFromFiles(bucket, files = []) {
+  const result = {
+    frontCover: [],
+    backCover: [],
+    titlePage: [],
+    spine: [],
+    editionNotice: [],
+    boxA: [],
+    boxB: [],
+    all: []
+  };
+  if (!Array.isArray(files)) return result;
+  for (const f of files) {
+    const key = typeof f === 'string' ? f : (f.key || '');
+    const fn = typeof f === 'string' ? f : (f.filename || f.key || '');
+    if (!key) continue;
+    const s3Uri = key.startsWith('s3://') ? key : `s3://${bucket}/${key}`;
+    result.all.push(s3Uri);
+    const shotType = getShotType(fn);
+    if (shotType === 'front') result.frontCover.push(s3Uri);
+    else if (shotType === 'back') result.backCover.push(s3Uri);
+    else if (shotType === 'title') result.titlePage.push(s3Uri);
+    else if (shotType === 'spine') result.spine.push(s3Uri);
+    else if (shotType === 'edition') result.editionNotice.push(s3Uri);
+    else if (shotType === 'boxA') result.boxA.push(s3Uri);
+    else if (shotType === 'boxB') result.boxB.push(s3Uri);
+  }
+  return result;
+}
+
+// -------------------------------------------------------------
+// S3 QC, Physical Book Inspection & Arun Pre-Processing Inventory Report Generator
 // -------------------------------------------------------------
 async function generateJaguarQcExport({ targetLot = 'Lot-159J', scope = 'captured', targetBox = '', targetDate = '', client = 'Jaguar' }) {
   const isMustang = client.toLowerCase() === 'mustang' || targetLot.toLowerCase().includes('journalverificationimages') || targetLot.toLowerCase().includes('mustang');
   const bucket = isMustang ? 'innoscanmussgp1-s3' : 'innoscanjagjx1-s3';
   const cleanTargetLot = targetLot || (isMustang ? 'JournalVerificationImages' : 'Lot-159J');
   const basePrefix = isMustang ? 'innoscanmussgp1/JournalVerificationImages/' : `Phase-09/${cleanTargetLot}/`;
-  const explorerData = await loadS3ExplorerData({ targetBucket: bucket, basePrefix, forceRefresh: false, client: isMustang ? 'Mustang' : 'Jaguar' });
-  const s3Map = explorerData.isbns;
 
-  console.log(`[QC Export 25-Col] Building export for ${cleanTargetLot} (${client}, scope: ${scope}, date: ${targetDate || 'ALL'})...`);
+  let s3Map = new Map();
+  try {
+    const explorerData = await loadS3ExplorerData({ targetBucket: bucket, basePrefix, forceRefresh: false, client: isMustang ? 'Mustang' : 'Jaguar' });
+    s3Map = explorerData.isbns || new Map();
+  } catch (s3Err) {
+    console.warn(`[QC Export] S3 load fallback for ${cleanTargetLot}:`, s3Err.message);
+  }
+
+  console.log(`[QC Export + Book Inspection] Building Arun Pre-Processing Inventory Report for ${cleanTargetLot} (${client}, scope: ${scope}, date: ${targetDate || 'ALL'})...`);
+
+  // Load saved database inspections for this lot (and global fallback by ISBN)
+  const allDbInspections = listInspections();
+  const lotDbInspections = listInspections({ lotNumber: cleanTargetLot });
+  const inspectionByIsbn = new Map();
+  for (const rec of allDbInspections) {
+    if (!inspectionByIsbn.has(rec.isbn)) inspectionByIsbn.set(rec.isbn, rec);
+    if (rec.baseIsbn && !inspectionByIsbn.has(rec.baseIsbn)) inspectionByIsbn.set(rec.baseIsbn, rec);
+  }
+  // Prefer lot-specific inspection records over global matches
+  for (const rec of lotDbInspections) {
+    inspectionByIsbn.set(rec.isbn, rec);
+    if (rec.baseIsbn) inspectionByIsbn.set(rec.baseIsbn, rec);
+  }
 
   // Load manifest
   let manifestItems = [];
@@ -4009,75 +4348,157 @@ async function generateJaguarQcExport({ targetLot = 'Lot-159J', scope = 'capture
     'Box B Image (Internal)',
     'S3 Path Image',
     'All Images Are Complete',
-    'All Parts Are Complete'
+    'All Parts Are Complete',
+    'Physical Inspection Status',
+    'Checklist Score',
+    'Release Gate',
+    'PH Remarks',
+    'Inspector',
+    'Inspected At',
+    'Front Cover S3 Path',
+    'Back Cover S3 Path',
+    'Title Page S3 Path',
+    'Spine S3 Path',
+    'Edition Notice S3 Path',
+    'Box A S3 Path',
+    'Box B S3 Path',
+    'All Inspection Photo S3 Paths'
   ];
 
   function buildRow(item, sNoVal, s3Entry) {
     const cleanIsbn = String(item.isbn || '').trim();
     const data = s3Entry || s3Map.get(cleanIsbn);
-    const partsCount = data?.partsCount || (data ? detectPartsCount(data.files) : (parseInt(item.parts, 10) || 1));
+    const dbRec = item._dbInspection || inspectionByIsbn.get(cleanIsbn) || inspectionByIsbn.get(getBaseIsbn(cleanIsbn)) || null;
+    const partsCount = data?.partsCount || (data ? detectPartsCount(data.files) : (parseInt(dbRec?.part || item.parts, 10) || 1));
     const files = data ? (data.canonicalFiles || getCanonicalJournalFiles(data.files, partsCount)) : [];
     const shots = verifyJournalShots(data?.files || files, partsCount);
     const isCaptured = Boolean(data && files.length > 0);
+    const s3Paths = isCaptured
+      ? buildS3PhotoPathsFromFiles(bucket, files)
+      : (dbRec?.s3PhotoPaths && typeof dbRec.s3PhotoPaths === 'object' ? dbRec.s3PhotoPaths : buildS3PhotoPathsFromFiles(bucket, []));
 
-    const partsVal = partsCount;
-    const boxNo = item.boxNumber ? (isNaN(item.boxNumber) ? item.boxNumber : Number(item.boxNumber)) : '';
+    const partsVal = dbRec?.part || partsCount;
+    const boxRaw = dbRec?.boxNumber || item.boxNumber || '';
+    const boxNo = boxRaw ? (isNaN(boxRaw) ? boxRaw : Number(boxRaw)) : '';
     const isbnVal = isNaN(cleanIsbn) ? cleanIsbn : Number(cleanIsbn);
-    const pubYear = item.publicationYear ? (isNaN(item.publicationYear) ? item.publicationYear : Number(item.publicationYear)) : '';
-    const volVal = item.volume ? (isNaN(item.volume) ? item.volume : Number(item.volume)) : '';
-    const issueVal = item.issues ? (isNaN(item.issues) ? item.issues : Number(item.issues)) : '';
+    const yearRaw = dbRec?.pubYear || item.publicationYear || '';
+    const pubYear = yearRaw ? (isNaN(yearRaw) ? yearRaw : Number(yearRaw)) : '';
+    const volRaw = dbRec?.volume || item.volume || '';
+    const volVal = volRaw ? (isNaN(volRaw) ? volRaw : Number(volRaw)) : '';
+    const issRaw = dbRec?.issue || item.issues || '';
+    const issueVal = issRaw ? (isNaN(issRaw) ? issRaw : Number(issRaw)) : '';
     const orderVal = item.order || (isMustang ? 'Mustang Order' : 'Jag Journals Order 2');
+
+    // Inventory Status PH: prioritize real DB physical inspection disposition when present
+    let inventoryStatus;
+    if (dbRec?.finalDisposition) {
+      inventoryStatus = dbRec.finalDisposition;
+    } else if (shots.allComplete) {
+      inventoryStatus = 'Pending Physical Inspection (Images Complete)';
+    } else if (isCaptured) {
+      inventoryStatus = 'Incomplete (Missing Shots)';
+    } else {
+      inventoryStatus = 'Physical book not received';
+    }
+
+    const inspectionStatus = dbRec ? 'Inspected' : 'Pending Inspection';
+    const checklistScore = dbRec ? `${dbRec.checklistPassCount}/${CHECKLIST_KEYS.length}` : '0/12';
+    const releaseGate = dbRec
+      ? (dbRec.releaseForScanning ? 'RELEASED FOR SCANNING' : 'HOLD - DO NOT SCAN')
+      : 'PENDING INSPECTION';
+
+    const folderS3Path = (isCaptured ? (data?.s3Path || '') : '') || dbRec?.imageVerificationPath || '';
+    const joinUris = (arr) => Array.isArray(arr) ? arr.join(' | ') : (arr || '');
 
     return [
       sNoVal,
-      item.lotNumber || cleanTargetLot,
+      dbRec?.lotNumber || item.lotNumber || cleanTargetLot,
       boxNo,
       isbnVal,
       1,
       orderVal,
-      item.printIssn || '',
-      item.title || item.journalName || (isMustang ? 'Mustang Journal Proofs' : ''),
-      item.publisher || '',
+      dbRec?.printIssn || item.printIssn || '',
+      dbRec?.journalName || item.title || item.journalName || (isMustang ? 'Mustang Journal Proofs' : ''),
+      dbRec?.publisher || item.publisher || '',
       pubYear,
       volVal,
       issueVal,
       partsVal,
       isMustang ? 'Mustang Verification' : 'Jaguar Phase-09',
-      shots.allComplete ? 'Ok For Scanning' : (isCaptured ? 'Incomplete (Missing Shots)' : 'Physical book not received'),
-      shots.frontCover ? 'Y' : 'N',
-      shots.backCover ? 'Y' : 'N',
-      shots.titlePage ? 'Y' : 'N',
-      shots.spine ? 'Y' : 'N',
-      shots.editionNotice ? 'Y' : 'N',
-      shots.boxA ? 'Y' : 'N',
-      shots.boxB ? 'Y' : 'N',
-      isCaptured ? (data?.s3Path || '') : '',
+      inventoryStatus,
+      (shots.frontCover || (s3Paths.frontCover?.length > 0)) ? 'Y' : 'N',
+      (shots.backCover || (s3Paths.backCover?.length > 0)) ? 'Y' : 'N',
+      (shots.titlePage || (s3Paths.titlePage?.length > 0)) ? 'Y' : 'N',
+      (shots.spine || (s3Paths.spine?.length > 0)) ? 'Y' : 'N',
+      (shots.editionNotice || (s3Paths.editionNotice?.length > 0)) ? 'Y' : 'N',
+      (shots.boxA || (s3Paths.boxA?.length > 0)) ? 'Y' : 'N',
+      (shots.boxB || (s3Paths.boxB?.length > 0)) ? 'Y' : 'N',
+      folderS3Path,
       shots.allComplete ? 'Y' : 'N',
-      shots.allPartsComplete ? 'Y' : 'N'
+      shots.allPartsComplete ? 'Y' : 'N',
+      inspectionStatus,
+      checklistScore,
+      releaseGate,
+      dbRec?.phRemarks || '',
+      dbRec?.inspectorName || '',
+      dbRec?.updatedAt || '',
+      joinUris(s3Paths.frontCover),
+      joinUris(s3Paths.backCover),
+      joinUris(s3Paths.titlePage),
+      joinUris(s3Paths.spine),
+      joinUris(s3Paths.editionNotice),
+      joinUris(s3Paths.boxA),
+      joinUris(s3Paths.boxB),
+      joinUris(s3Paths.all)
     ];
   }
 
   let itemsToExport = [];
+  const seenExportIsbns = new Set();
+
   if (scope === 'all' || scope === 'full') {
-    itemsToExport = manifestItems;
-    if (targetDate && targetDate !== 'all') {
-      itemsToExport = itemsToExport.filter(it => {
-        const s3 = s3Map.get(String(it.isbn).trim());
-        return s3 && s3.date === targetDate;
-      });
+    for (const m of manifestItems) {
+      const cleanIsbn = String(m.isbn || '').trim();
+      if (targetDate && targetDate !== 'all') {
+        const s3 = s3Map.get(cleanIsbn);
+        if (!s3 || s3.date !== targetDate) continue;
+      }
+      seenExportIsbns.add(cleanIsbn);
+      itemsToExport.push(m);
+    }
+    // Also append any S3-captured or DB-inspected items for this lot not listed in manifest (e.g. Others / non-Excess)
+    for (const rec of lotDbInspections) {
+      if (rec.finalDisposition?.toLowerCase().startsWith('excess')) continue;
+      if (!seenExportIsbns.has(rec.isbn)) {
+        seenExportIsbns.add(rec.isbn);
+        itemsToExport.push({
+          sNo: String(itemsToExport.length + 1),
+          isbn: rec.isbn,
+          lotNumber: rec.lotNumber || cleanTargetLot,
+          boxNumber: rec.boxNumber || '',
+          title: rec.journalName || 'Inspected Journal',
+          publisher: rec.publisher || '',
+          printIssn: rec.printIssn || '',
+          publicationYear: rec.pubYear || '',
+          volume: rec.volume || '',
+          issues: rec.issue || '',
+          _dbInspection: rec
+        });
+      }
     }
   } else {
-    // Only captured items
+    // Captured + Inspected items
     const manifestByIsbn = new Map(manifestItems.map(it => [String(it.isbn).trim(), it]));
     for (const [isbn, s3Data] of s3Map.entries()) {
       if (targetDate && targetDate !== 'all' && s3Data.date !== targetDate) continue;
+      seenExportIsbns.add(isbn);
       const mItem = manifestByIsbn.get(isbn);
       if (mItem) {
         itemsToExport.push({ ...mItem, _s3Data: s3Data });
       } else {
         itemsToExport.push({
           sNo: String(itemsToExport.length + 1),
-          isbn: isbn,
+          isbn,
           lotNumber: cleanTargetLot,
           boxNumber: '',
           title: 'Verified Captured Journal',
@@ -4090,20 +4511,59 @@ async function generateJaguarQcExport({ targetLot = 'Lot-159J', scope = 'capture
         });
       }
     }
+    // Also include DB-inspected books in this lot even if not yet on S3
+    for (const rec of lotDbInspections) {
+      if (rec.finalDisposition?.toLowerCase().startsWith('excess')) continue;
+      if (!seenExportIsbns.has(rec.isbn)) {
+        seenExportIsbns.add(rec.isbn);
+        const mItem = manifestByIsbn.get(rec.isbn);
+        itemsToExport.push({
+          ...(mItem || {}),
+          sNo: mItem?.sNo || String(itemsToExport.length + 1),
+          isbn: rec.isbn,
+          lotNumber: rec.lotNumber || cleanTargetLot,
+          boxNumber: rec.boxNumber || mItem?.boxNumber || '',
+          title: rec.journalName || mItem?.title || 'Inspected Journal',
+          publisher: rec.publisher || mItem?.publisher || '',
+          printIssn: rec.printIssn || mItem?.printIssn || '',
+          publicationYear: rec.pubYear || mItem?.publicationYear || '',
+          volume: rec.volume || mItem?.volume || '',
+          issues: rec.issue || mItem?.issues || '',
+          _dbInspection: rec
+        });
+      }
+    }
   }
 
   // Sort by numeric sNo
   itemsToExport.sort((a, b) => (parseInt(a.sNo, 10) || 0) - (parseInt(b.sNo, 10) || 0));
 
   const rows = [HEADERS];
+  const dispositionCounts = {};
+  for (const d of FINAL_DISPOSITIONS) dispositionCounts[d] = 0;
+  dispositionCounts['Pending Physical Inspection (Images Complete)'] = 0;
+  dispositionCounts['Incomplete (Missing Shots)'] = 0;
+  dispositionCounts['Physical book not received'] = 0;
+
   let okCount = 0;
+  let inspectedCount = 0;
+  let heldRejectedCount = 0;
   let missingCount = 0;
 
   itemsToExport.forEach((it, idx) => {
     const sNoVal = (scope === 'all' || scope === 'full') ? (parseInt(it.sNo, 10) || idx + 1) : (idx + 1);
     const row = buildRow(it, sNoVal, it._s3Data);
-    if (row[14] === 'Ok For Scanning') {
+    const statusVal = row[14];
+    const inspStatus = row[25];
+
+    if (dispositionCounts[statusVal] === undefined) dispositionCounts[statusVal] = 0;
+    dispositionCounts[statusVal]++;
+
+    if (inspStatus === 'Inspected') inspectedCount++;
+    if (statusVal.toLowerCase() === 'ok for scanning') {
       okCount++;
+    } else if (inspStatus === 'Inspected') {
+      heldRejectedCount++;
     } else {
       missingCount++;
     }
@@ -4114,7 +4574,7 @@ async function generateJaguarQcExport({ targetLot = 'Lot-159J', scope = 'capture
 
   const wb = XLSX.utils.book_new();
 
-  // 1. Packing_List with customized column spacing and alignment
+  // 1. Packing_List (Arun's Pre-Processing Inventory Report + S3 Paths + DB Inspection Results)
   const wsPacking = XLSX.utils.aoa_to_sheet(rows);
   wsPacking['!cols'] = [
     { wch: 8 },   // S.No.
@@ -4128,86 +4588,251 @@ async function generateJaguarQcExport({ targetLot = 'Lot-159J', scope = 'capture
     { wch: 35 },  // Publisher
     { wch: 18 },  // Publication Year
     { wch: 10 },  // Volume
-    { wch: 12 },  // Issues
+    { wch: 14 },  // Issues
     { wch: 8 },   // Parts
     { wch: 24 },  // Noida Remarks Jaguar
-    { wch: 32 },  // Inventory Status PH (Dropdown)
-    { wch: 26 },  // Front Cover Image (Client)
-    { wch: 26 },  // Back Cover Image (Internal)
-    { wch: 24 },  // Title Page Image (Client)
-    { wch: 20 },  // Spine Image (Client)
-    { wch: 26 },  // Edition Notice Image (Client)
-    { wch: 22 },  // Box A Image (Internal)
-    { wch: 22 },  // Box B Image (Internal)
-    { wch: 75 },  // S3 Path Image
-    { wch: 24 },  // All Images Are Complete
-    { wch: 24 }   // All Parts Are Complete
+    { wch: 42 },  // Inventory Status PH (Dropdown)
+    { wch: 24 },  // Front Cover Image
+    { wch: 24 },  // Back Cover Image
+    { wch: 24 },  // Title Page Image
+    { wch: 20 },  // Spine Image
+    { wch: 26 },  // Edition Notice Image
+    { wch: 20 },  // Box A Image
+    { wch: 20 },  // Box B Image
+    { wch: 70 },  // S3 Path Image
+    { wch: 22 },  // All Images Are Complete
+    { wch: 22 },  // All Parts Are Complete
+    { wch: 24 },  // Physical Inspection Status
+    { wch: 15 },  // Checklist Score
+    { wch: 24 },  // Release Gate
+    { wch: 42 },  // PH Remarks
+    { wch: 20 },  // Inspector
+    { wch: 24 },  // Inspected At
+    { wch: 65 },  // Front Cover S3 Path
+    { wch: 65 },  // Back Cover S3 Path
+    { wch: 65 },  // Title Page S3 Path
+    { wch: 65 },  // Spine S3 Path
+    { wch: 65 },  // Edition Notice S3 Path
+    { wch: 65 },  // Box A S3 Path
+    { wch: 65 },  // Box B S3 Path
+    { wch: 90 }   // All Inspection Photo S3 Paths
   ];
   XLSX.utils.book_append_sheet(wb, wsPacking, 'Packing_List');
 
-  // 2. Excess
-  const excessRows = [
-    ['ISBN', 'Print ISSN', 'Journal name', 'Publisher', 'Publication Year', 'Volume', 'Issues', 'Parts', 'Inventory Status  PH (Dropdown)', 'Inventory Remarks PH']
+  // 2. Inspection_Checklist_DB (Full 12-item physical inspection checklist matrix)
+  const checklistHeaders = [
+    'Inspection ID',
+    'Lot No.',
+    'Box No.',
+    'ISBN',
+    'Print ISSN',
+    'Journal Name',
+    'Publisher',
+    'Pub Year',
+    'Volume',
+    'Issue (Verified)',
+    'Issue (Manifest)',
+    'Part',
+    '1. Title Matches Physical & ILMS',
+    '2. Volume & Issue Verified',
+    '3. Pub Year & ISBN/ISSN Checked',
+    '4. Publisher & Pub Details Checked',
+    '5. No Unauthorized Reproduction',
+    '6. Authenticity Verified via Refs',
+    '7. Inventory Records Checked',
+    '8. Not Already Sourced (No Dup)',
+    '9. Complete Pages',
+    '10. Covers, Edition Notice & Parts Present',
+    '11. No Missing/Torn/Illegible Pages',
+    '12. No Water/Mold Contamination',
+    'Checklist Score',
+    'Final Disposition',
+    'Release For Scanning',
+    'PH Remarks',
+    'Inspector',
+    'Inspected At',
+    'Image Verification Path (S3)',
+    'All Inspection Photo S3 Paths'
   ];
+  const checklistRows = [checklistHeaders];
+  for (const rec of lotDbInspections) {
+    const c = rec.checklist || {};
+    const pf = (k) => (c[k] === 'pass' ? 'PASS' : c[k] === 'fail' ? 'FAIL' : 'N/A');
+    const allPhotos = Array.isArray(rec.s3PhotoPaths?.all) ? rec.s3PhotoPaths.all.join(' | ') : '';
+    checklistRows.push([
+      rec.id,
+      rec.lotNumber,
+      rec.boxNumber,
+      rec.isbn,
+      rec.printIssn,
+      rec.journalName,
+      rec.publisher,
+      rec.pubYear,
+      rec.volume,
+      rec.issue,
+      rec.manifestIssue,
+      rec.part,
+      pf('id_title_matches'),
+      pf('id_volume_issue'),
+      pf('id_year_isbn_issn'),
+      pf('auth_publisher_checked'),
+      pf('auth_no_unauthorized'),
+      pf('auth_verified_refs'),
+      pf('dup_records_checked'),
+      pf('dup_not_already_sourced'),
+      pf('cond_complete_pages'),
+      pf('cond_covers_edition_parts'),
+      pf('cond_no_page_defects'),
+      pf('cond_no_contamination'),
+      `${rec.checklistPassCount}/${CHECKLIST_KEYS.length}`,
+      rec.finalDisposition,
+      rec.releaseForScanning ? 'YES - OK FOR SCANNING' : 'NO - HOLD',
+      rec.phRemarks,
+      rec.inspectorName,
+      rec.updatedAt,
+      rec.imageVerificationPath,
+      allPhotos
+    ]);
+  }
+  const wsChecklist = XLSX.utils.aoa_to_sheet(checklistRows);
+  wsChecklist['!cols'] = checklistHeaders.map((h) => ({ wch: Math.max(16, Math.min(55, h.length + 6)) }));
+  XLSX.utils.book_append_sheet(wb, wsChecklist, 'Inspection_Checklist_DB');
+
+  // 3. Excess (Automatically populated from DB inspections marked Excess)
+  const excessRecords = lotDbInspections.filter(r => (r.finalDisposition || '').toLowerCase().startsWith('excess'));
+  dispositionCounts['Excess – Physical copy received but not listed in the packing list and ILMS.'] = excessRecords.length;
+  const excessRows = [
+    ['ISBN', 'Print ISSN', 'Journal name', 'Publisher', 'Publication Year', 'Volume', 'Issues', 'Parts', 'Inventory Status PH (Dropdown)', 'Inventory Remarks PH', 'S3 Path Image', 'Inspector', 'Inspected At']
+  ];
+  for (const ex of excessRecords) {
+    excessRows.push([
+      ex.isbn,
+      ex.printIssn,
+      ex.journalName,
+      ex.publisher,
+      ex.pubYear,
+      ex.volume,
+      ex.issue,
+      ex.part,
+      ex.finalDisposition,
+      ex.phRemarks,
+      ex.imageVerificationPath,
+      ex.inspectorName,
+      ex.updatedAt
+    ]);
+  }
   const wsExcess = XLSX.utils.aoa_to_sheet(excessRows);
   wsExcess['!cols'] = [
-    { wch: 16 }, { wch: 14 }, { wch: 45 }, { wch: 35 }, { wch: 18 }, { wch: 10 }, { wch: 12 }, { wch: 8 }, { wch: 32 }, { wch: 30 }
+    { wch: 16 }, { wch: 14 }, { wch: 45 }, { wch: 35 }, { wch: 18 }, { wch: 10 }, { wch: 12 }, { wch: 8 }, { wch: 45 }, { wch: 40 }, { wch: 65 }, { wch: 20 }, { wch: 24 }
   ];
   XLSX.utils.book_append_sheet(wb, wsExcess, 'Excess');
 
-  // 3. Summary
+  // 4. Summary (Live Pre-Processing Gate Status for Arun)
+  const pendingCount = Math.max(0, totalCount - inspectedCount);
+  const gateReady = totalCount > 0 && pendingCount === 0 && heldRejectedCount === 0;
   const summaryRows = [
-    ['Inventory Status', 'No. of books per inventory'],
-    ['Ok For Scanning', okCount],
-    ['Incomplete Part Set – No part number listed in the packing list but with part number in the physical copy', 0],
-    ['Others – Physical copy received but not found in ILMS', 0],
-    ['Physical book not received', missingCount],
-    ['Grand Total', totalCount]
+    ['Inventory Status / Physical Inspection Disposition', 'No. of books per inventory'],
+    ['OK for Scanning', dispositionCounts['OK for Scanning'] || 0],
+    ['Counterfeit / Authenticity or Provenance Unverified', dispositionCounts['Counterfeit / Authenticity or Provenance Unverified'] || 0],
+    ['Duplicate', dispositionCounts['Duplicate'] || 0],
+    ['Damaged / Incomplete / Unscannable', dispositionCounts['Damaged / Incomplete / Unscannable'] || 0],
+    ['Incorrect / Not an Approved Title', dispositionCounts['Incorrect / Not an Approved Title'] || 0],
+    ['On Hold — For Review', dispositionCounts['On Hold — For Review'] || 0],
+    ['Incomplete Part Set – No part number listed in the packing list but with part number in the physical copy', dispositionCounts['Incomplete Part Set – No part number listed in the packing list but with part number in the physical copy'] || 0],
+    ['Excess – Physical copy received but not listed in the packing list and ILMS.', excessRecords.length],
+    ['Others – Physical copy received but not found in ILMS.', dispositionCounts['Others – Physical copy received but not found in ILMS.'] || 0],
+    ['Pending Physical Inspection (Images Complete)', dispositionCounts['Pending Physical Inspection (Images Complete)'] || 0],
+    ['Incomplete (Missing Shots)', dispositionCounts['Incomplete (Missing Shots)'] || 0],
+    ['Physical book not received', dispositionCounts['Physical book not received'] || 0],
+    ['Grand Total (Packing List + Excess)', totalCount + excessRecords.length],
+    [],
+    ['Pre-Processing Readiness Gate (Arun Report)', gateReady ? 'READY FOR SCANNING PROCESSING' : 'HOLD — PENDING INSPECTIONS / EXCEPTIONS TO RESOLVE'],
+    ['Total Inspected in Database', inspectedCount + excessRecords.length],
+    ['Released for Scanning (OK)', okCount],
+    ['Held / Rejected / Exceptions', heldRejectedCount + excessRecords.length],
+    ['Pending Inspection', pendingCount],
+    ['Report Generated At (UTC)', new Date().toISOString()]
   ];
   const summaryAoa = [
+    [`Arun Pre-Processing Inventory & Physical Inspection Summary — ${cleanTargetLot} (${client})`],
     [],
     ...summaryRows
   ];
   const wsSummary = XLSX.utils.aoa_to_sheet(summaryAoa);
   wsSummary['!cols'] = [
-    { wch: 85 }, { wch: 25 }
+    { wch: 95 }, { wch: 45 }
   ];
   XLSX.utils.book_append_sheet(wb, wsSummary, 'Summary');
 
-  // 4. Drop down
+  // 5. Drop down
   const dropdownRows = [
-    ['Counterfeit - authenticity or provenance cannot be verified'],
-    ['Duplicate - same title, volume and issue already sourced'],
-    ['Damaged, incomplete or unscannable (e.g. missing pages, water or mold damage)'],
-    ['Incorrect - not an approved title'],
-    ['Ok For Scanning'],
-    ['Incomplete Part Set – No part number listed in the packing list but with part number in the physical copy'],
-    ['Excess – Physical copy received but not listed in the packing list and ILMS'],
-    ['Others – Physical copy received but not found in ILMS'],
+    ...FINAL_DISPOSITIONS.map(d => [d]),
     ['Physical book not received']
   ];
   const wsDropdown = XLSX.utils.aoa_to_sheet(dropdownRows);
   wsDropdown['!cols'] = [
-    { wch: 85 }
+    { wch: 95 }
   ];
   XLSX.utils.book_append_sheet(wb, wsDropdown, 'Drop down');
 
   const dateSuffix = targetDate && targetDate !== 'all' ? `_${targetDate}` : '';
   const filenameBase = (scope === 'all' || scope === 'full')
-    ? `${cleanTargetLot}_Book_Confirmation_and_Verification${dateSuffix}`
+    ? `${cleanTargetLot}_Arun_Inventory_Inspection_Report${dateSuffix}`
     : `${cleanTargetLot}_Captured_Journals_QC_Verification${dateSuffix}`;
 
   return {
     wb,
     rows,
+    checklistRows,
     excessRows,
     summaryRows,
     dropdownRows,
     filenameBase,
     totalCount,
+    inspectedCount: inspectedCount + excessRecords.length,
     okCount,
+    heldRejectedCount: heldRejectedCount + excessRecords.length,
+    pendingCount,
     missingCount
   };
+}
+
+/**
+ * Automatically generates and saves Arun's Pre-Processing Inventory Report (.xlsx)
+ * to disk and logs the generation record in the SQLite database.
+ */
+async function autoGenerateArunInventoryReport(lotNumber, client = 'Jaguar', triggerReason = 'auto_inspection_save') {
+  const cleanLot = String(lotNumber || '').trim() || 'Lot-160J';
+  const safeLot = cleanLot.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const reportsDir = getDbInfo().reportsDir;
+  fs.ensureDirSync(reportsDir);
+
+  const qcResult = await generateJaguarQcExport({
+    targetLot: cleanLot,
+    scope: 'full',
+    client
+  });
+
+  const filename = `${safeLot}_Arun_PreProcessing_Inventory_Report.xlsx`;
+  const filePath = path.join(reportsDir, filename);
+  const buffer = XLSX.write(qcResult.wb, { type: 'buffer', bookType: 'xlsx' });
+  await fs.writeFile(filePath, buffer);
+
+  const record = recordGeneratedReport({
+    lotNumber: cleanLot,
+    client,
+    filename,
+    filePath,
+    totalBooks: qcResult.totalCount,
+    inspectedCount: qcResult.inspectedCount,
+    okForScanningCount: qcResult.okCount,
+    heldRejectedCount: qcResult.heldRejectedCount,
+    pendingCount: qcResult.pendingCount,
+    triggerReason
+  });
+
+  console.log(`[Auto Report] Generated Arun Inventory Report: ${filename} (${qcResult.inspectedCount}/${qcResult.totalCount} inspected, ${qcResult.okCount} OK)`);
+  return record;
 }
 
 // -------------------------------------------------------------
@@ -4311,6 +4936,13 @@ app.get('/api/s3/explorer/items', async (req, res) => {
     const items = [];
     let counter = 1;
 
+    // Load DB inspections to overlay physical inspection disposition in S3 Explorer
+    const dbInspMap = new Map();
+    for (const rec of listInspections({ lotNumber })) {
+      dbInspMap.set(rec.isbn, rec);
+      if (rec.baseIsbn) dbInspMap.set(rec.baseIsbn, rec);
+    }
+
     for (const [isbn, s3Data] of data.isbns.entries()) {
       if (targetDate && targetDate !== 'all' && s3Data.date !== targetDate) continue;
 
@@ -4319,6 +4951,7 @@ app.get('/api/s3/explorer/items', async (req, res) => {
       const shots = s3Data.shots || verifyJournalShots(s3Data.files, partsCount);
       const isComplete = Boolean(shots.allComplete);
       const isMultiPart = Boolean(partsCount > 1);
+      const dbInsp = dbInspMap.get(isbn) || dbInspMap.get(getBaseIsbn(isbn)) || null;
 
       if (filter === 'complete' && !isComplete) continue;
       if (filter === 'incomplete' && isComplete) continue;
@@ -4352,7 +4985,8 @@ app.get('/api/s3/explorer/items', async (req, res) => {
         issues: m.issues || '',
         parts: partsCount,
         noidaRemarks: isMustang ? 'Mustang Verification' : 'Jaguar Phase-09',
-        inventoryStatus: isComplete ? 'Ok For Scanning' : 'Incomplete',
+        inventoryStatus: dbInsp?.finalDisposition || (isComplete ? 'Ok For Scanning' : 'Incomplete'),
+        inspection: dbInsp,
         shots: {
           frontCover: Boolean(shots.frontCover),
           backCover: Boolean(shots.backCover),
@@ -4989,7 +5623,7 @@ function getBoxShots(lotNumber, boxNumber) {
   return { hasBoxShot: false, hasUnboxShot: false, hasBoxAShot: false, hasBoxBShot: false, boxShotUrl: null, unboxShotUrl: null, boxMeta: null };
 }
 
-async function saveBoxShotToFile(lotNumber, boxNumber, shotNumber, buffer, blurScore, client = null) {
+async function saveBoxShotToFile(lotNumber, boxNumber, shotNumber, buffer, blurScore, client = null, sourceStation = null) {
   if (!buffer || buffer.length < 100) return null;
   const key = getBoxKey(lotNumber, boxNumber);
   if (!key) return null;
@@ -5025,10 +5659,12 @@ async function saveBoxShotToFile(lotNumber, boxNumber, shotNumber, buffer, blurS
 
   await fs.writeFile(filePath, buffer);
 
+  const resolvedSourceStation = (sourceStation && String(sourceStation).trim()) || getLocalStationName();
   const metaPath = path.join(primaryBoxDir, 'box_meta.json');
   let meta = {
     lotNumber: lotNumber || 'Unassigned',
     boxNumber: boxNumber || '',
+    sourceStation: resolvedSourceStation,
     updatedAt: new Date().toISOString(),
     shots: {}
   };
@@ -5039,13 +5675,15 @@ async function saveBoxShotToFile(lotNumber, boxNumber, shotNumber, buffer, blurS
     meta._backups = meta._backups || {};
     meta._backups[shotNumber] = { ...meta.shots[shotNumber] };
   }
+  meta.sourceStation = resolvedSourceStation;
   meta.updatedAt = new Date().toISOString();
   meta.shots = meta.shots || {};
   meta.shots[shotNumber] = {
     filename,
     savedAt: new Date().toISOString(),
     type: SHOT_DEFINITIONS[shotNumber]?.type || (shotNumber === 1 ? 'Box A' : 'Box B'),
-    blurScore: blurScore || null
+    blurScore: blurScore || null,
+    sourceStation: resolvedSourceStation
   };
   await fs.writeJson(metaPath, meta, { spaces: 2 });
 
@@ -5063,13 +5701,11 @@ async function saveBoxShotToFile(lotNumber, boxNumber, shotNumber, buffer, blurS
   return filename;
 }
 
-// Fast single-box peer pull with circuit breaker (only called once per box session if local _boxes is missing shots)
+// Fast single-box parallel peer pull across all Box Source PCs (e.g. PC 1 & PC 2) with per-peer circuit breaker
 async function pullSingleBoxShotsFromPeer(lotNumber, boxNumber) {
+  if (!config.peerSyncEnabled) return false;
   if (!boxNumber) return false;
-  const targetPeers = getAllTargetPeers();
-  if (targetPeers.length === 0 && config.peerIp) {
-    targetPeers.push(`${config.peerIp}:${config.peerPort || 3001}`);
-  }
+  const targetPeers = getBoxSourcePeers().filter(addr => isPeerAvailable(addr));
   if (targetPeers.length === 0) return false;
 
   const peerBoxKey = getBoxKey(lotNumber, boxNumber);
@@ -5080,74 +5716,98 @@ async function pullSingleBoxShotsFromPeer(lotNumber, boxNumber) {
   const targetStorage = config.clientProfiles?.[targetClient]?.storagePath || config.storagePath;
   const destBoxDir = path.join(targetStorage, '_boxes', peerBoxKey);
 
-  for (const peerAddr of targetPeers) {
-    try {
-      const peerApiUrl = `http://${peerAddr}/api/sync/get-box-shots?lotNumber=${encodeURIComponent(lotNumber || '')}&boxNumber=${encodeURIComponent(boxNumber || '')}&client=${encodeURIComponent(targetClient)}`;
-      const apiRes = await fetch(peerApiUrl, {
-        headers: getLocalHeadersForPeer(),
-        signal: AbortSignal.timeout(3000)
-      }).catch(() => null);
-
-      if (!apiRes || !apiRes.ok) continue;
-
-      const apiData = await apiRes.json().catch(() => null);
-      if (!apiData?.boxShots) continue;
-
-      let pulledAny = false;
-      if (apiData.boxShots.hasBoxShot && apiData.boxShots.boxShotUrl && !isValidImageFile(path.join(destBoxDir, 'shot_1_box_a.jpg'))) {
-        const imgRes = await fetch(`http://${peerAddr}${apiData.boxShots.boxShotUrl}`, {
+  // Query all Box Source PCs (PC 1, PC 2, etc.) in parallel so whichever PC photographed this box responds immediately
+  const results = await Promise.allSettled(
+    targetPeers.map(async (peerAddr) => {
+      try {
+        const peerApiUrl = `http://${peerAddr}/api/sync/get-box-shots?lotNumber=${encodeURIComponent(lotNumber || '')}&boxNumber=${encodeURIComponent(boxNumber || '')}&client=${encodeURIComponent(targetClient)}`;
+        const apiRes = await fetch(peerApiUrl, {
           headers: getLocalHeadersForPeer(),
-          signal: AbortSignal.timeout(3500)
+          signal: AbortSignal.timeout(1500)
         }).catch(() => null);
-        if (imgRes && imgRes.ok) {
-          const buf = Buffer.from(await imgRes.arrayBuffer());
-          if (buf.length > 1024) {
-            fs.ensureDirSync(destBoxDir);
-            await fs.writeFile(path.join(destBoxDir, 'shot_1_box_a.jpg'), buf);
-            if (config.storagePath && config.storagePath !== targetStorage) {
-              try {
-                const mDir = path.join(config.storagePath, '_boxes', peerBoxKey);
-                fs.ensureDirSync(mDir);
-                await fs.writeFile(path.join(mDir, 'shot_1_box_a.jpg'), buf);
-              } catch (e) {}
+
+        if (!apiRes) {
+          markPeerFailure(peerAddr);
+          return false;
+        }
+        markPeerSuccess(peerAddr);
+        if (!apiRes.ok) return false;
+
+        const apiData = await apiRes.json().catch(() => null);
+        if (!apiData?.boxShots) return false;
+
+        let pulledAny = false;
+        if (apiData.boxShots.hasBoxShot && apiData.boxShots.boxShotUrl && !isValidImageFile(path.join(destBoxDir, 'shot_1_box_a.jpg'))) {
+          const imgRes = await fetch(`http://${peerAddr}${apiData.boxShots.boxShotUrl}`, {
+            headers: getLocalHeadersForPeer(),
+            signal: AbortSignal.timeout(3500)
+          }).catch(() => null);
+          if (imgRes && imgRes.ok) {
+            const buf = Buffer.from(await imgRes.arrayBuffer());
+            if (buf.length > 1024) {
+              fs.ensureDirSync(destBoxDir);
+              await fs.writeFile(path.join(destBoxDir, 'shot_1_box_a.jpg'), buf);
+              if (config.storagePath && config.storagePath !== targetStorage) {
+                try {
+                  const mDir = path.join(config.storagePath, '_boxes', peerBoxKey);
+                  fs.ensureDirSync(mDir);
+                  await fs.writeFile(path.join(mDir, 'shot_1_box_a.jpg'), buf);
+                } catch (e) {}
+              }
+              pulledAny = true;
             }
-            pulledAny = true;
           }
         }
-      }
 
-      if (apiData.boxShots.hasUnboxShot && apiData.boxShots.unboxShotUrl && !isValidImageFile(path.join(destBoxDir, 'shot_2_box_b.jpg'))) {
-        const imgRes2 = await fetch(`http://${peerAddr}${apiData.boxShots.unboxShotUrl}`, {
-          headers: getLocalHeadersForPeer(),
-          signal: AbortSignal.timeout(3500)
-        }).catch(() => null);
-        if (imgRes2 && imgRes2.ok) {
-          const buf2 = Buffer.from(await imgRes2.arrayBuffer());
-          if (buf2.length > 1024) {
-            fs.ensureDirSync(destBoxDir);
-            await fs.writeFile(path.join(destBoxDir, 'shot_2_box_b.jpg'), buf2);
-            if (config.storagePath && config.storagePath !== targetStorage) {
-              try {
-                const mDir = path.join(config.storagePath, '_boxes', peerBoxKey);
-                fs.ensureDirSync(mDir);
-                await fs.writeFile(path.join(mDir, 'shot_2_box_b.jpg'), buf2);
-              } catch (e) {}
+        if (apiData.boxShots.hasUnboxShot && apiData.boxShots.unboxShotUrl && !isValidImageFile(path.join(destBoxDir, 'shot_2_box_b.jpg'))) {
+          const imgRes2 = await fetch(`http://${peerAddr}${apiData.boxShots.unboxShotUrl}`, {
+            headers: getLocalHeadersForPeer(),
+            signal: AbortSignal.timeout(3500)
+          }).catch(() => null);
+          if (imgRes2 && imgRes2.ok) {
+            const buf2 = Buffer.from(await imgRes2.arrayBuffer());
+            if (buf2.length > 1024) {
+              fs.ensureDirSync(destBoxDir);
+              await fs.writeFile(path.join(destBoxDir, 'shot_2_box_b.jpg'), buf2);
+              if (config.storagePath && config.storagePath !== targetStorage) {
+                try {
+                  const mDir = path.join(config.storagePath, '_boxes', peerBoxKey);
+                  fs.ensureDirSync(mDir);
+                  await fs.writeFile(path.join(mDir, 'shot_2_box_b.jpg'), buf2);
+                } catch (e) {}
+              }
+              pulledAny = true;
             }
-            pulledAny = true;
           }
         }
-      }
 
-      if (pulledAny && apiData.boxShots.boxMeta) {
-        try {
-          await fs.writeJson(path.join(destBoxDir, 'box_meta.json'), apiData.boxShots.boxMeta, { spaces: 2 });
-        } catch (e) {}
+        if (pulledAny) {
+          const peerEntry = peerRegistry.get(peerAddr);
+          const mergedBoxMeta = {
+            ...(apiData.boxShots.boxMeta || {}),
+            sourceStation: apiData.boxShots.boxMeta?.sourceStation || peerEntry?.stationName || peerAddr.split(':')[0]
+          };
+          try {
+            await fs.writeJson(path.join(destBoxDir, 'box_meta.json'), mergedBoxMeta, { spaces: 2 });
+            if (config.storagePath && config.storagePath !== targetStorage) {
+              const mDir = path.join(config.storagePath, '_boxes', peerBoxKey);
+              fs.ensureDirSync(mDir);
+              await fs.writeJson(path.join(mDir, 'box_meta.json'), mergedBoxMeta, { spaces: 2 });
+            }
+          } catch (e) {}
+          return true;
+        }
+        return false;
+      } catch (e) {
+        return false;
       }
-      if (pulledAny) {
-        invalidateBoxesDiskCache();
-        return true;
-      }
-    } catch (e) {}
+    })
+  );
+
+  const anyPulled = results.some(r => r.status === 'fulfilled' && r.value === true);
+  if (anyPulled) {
+    invalidateBoxesDiskCache();
+    return true;
   }
   return false;
 }
@@ -5225,6 +5885,14 @@ async function applyBoxShotsToIsbn(cleanIsbn, lotNumber, boxNumber, folderPath, 
   }
 
   if (inherited1 || inherited2) {
+    let boxMeta = null;
+    try {
+      const bmPath = path.join(boxDir, 'box_meta.json');
+      if (fs.existsSync(bmPath)) boxMeta = fs.readJsonSync(bmPath);
+    } catch (e) {}
+    const sourceStation1 = boxMeta?.shots?.[1]?.sourceStation || boxMeta?.sourceStation || 'Box Station';
+    const sourceStation2 = boxMeta?.shots?.[2]?.sourceStation || boxMeta?.sourceStation || 'Box Station';
+
     let metadata = existingMeta || {
       identifier: cleanIsbn,
       isbn: getBaseIsbn(cleanIsbn),
@@ -5240,7 +5908,8 @@ async function applyBoxShotsToIsbn(cleanIsbn, lotNumber, boxNumber, folderPath, 
         savedAt: new Date().toISOString(),
         type: SHOT_DEFINITIONS[1].type,
         scope: SHOT_DEFINITIONS[1].scope,
-        inheritedFromBox: true
+        inheritedFromBox: true,
+        inheritedFromStation: sourceStation1
       };
     }
     if (inherited2) {
@@ -5249,7 +5918,8 @@ async function applyBoxShotsToIsbn(cleanIsbn, lotNumber, boxNumber, folderPath, 
         savedAt: new Date().toISOString(),
         type: SHOT_DEFINITIONS[2].type,
         scope: SHOT_DEFINITIONS[2].scope,
-        inheritedFromBox: true
+        inheritedFromBox: true,
+        inheritedFromStation: sourceStation2
       };
     }
     metadata.updatedAt = new Date().toISOString();
@@ -5998,7 +6668,7 @@ app.post('/api/capture/save-shot', async (req, res) => {
     // If Shot 1 (Box) or Shot 2 (Unbox), save to box-level storage immediately before broadcasting
     if ((sNum === 1 || sNum === 2) && resolvedBox) {
       const shotClient = req.body.client || (isJaguarLot(resolvedLot) ? 'Jaguar' : 'Mustang');
-      await saveBoxShotToFile(resolvedLot, resolvedBox, sNum, buffer, blurScore, shotClient);
+      await saveBoxShotToFile(resolvedLot, resolvedBox, sNum, buffer, blurScore, shotClient, getLocalStationName());
     }
 
     const boxShotsData = (resolvedBox) ? getBoxShots(resolvedLot, resolvedBox) : null;
@@ -6016,8 +6686,10 @@ app.post('/api/capture/save-shot', async (req, res) => {
       boxShots: boxShotsData
     });
 
-    // Asynchronously replicate every shot taken to peer PC so both PCs immediately see each other's captures
-    if (!req.body.isReplication && config.peerSyncEnabled) {
+    // In 'full_mirror' mode, replicate every individual book shot to peers.
+    // In 'box_only' mode (Option 1 — recommended for 7 PCs), Shots 3-7 stay on the capturing PC and upload directly to S3,
+    // while Shots 1 & 2 (Box A & Box B) are always broadcast via replicateBoxShotToPeer() below.
+    if (!req.body.isReplication && config.peerSyncEnabled && config.peerSyncMode === 'full_mirror') {
       setImmediate(() => {
         replicateToPeer({
           isbn: cleanIsbn,
@@ -6052,7 +6724,8 @@ app.post('/api/capture/save-shot', async (req, res) => {
                 shotNumber: sNum,
                 imageBase64,
                 blurScore,
-                client: reqClientForBox
+                client: reqClientForBox,
+                sourceStation: getLocalStationName()
               });
             }
             const matchingItems = getManifestItemsForBox(resolvedLot, resolvedBox);
@@ -6495,7 +7168,7 @@ app.post('/api/capture/init-box', async (req, res) => {
   }
 });
 
-// Save Shot 1 (Box) or Shot 2 (Unbox) directly for a specific Box (PC 1 Box Mode)
+// Save Shot 1 (Box) or Shot 2 (Unbox) directly for a specific Box (Box Station: PC 1 & PC 2)
 app.post('/api/boxes/save-shot', async (req, res) => {
   try {
     const { lotNumber, boxNumber, shotNumber, imageBase64, blurScore, client } = req.body;
@@ -6507,8 +7180,9 @@ app.post('/api/boxes/save-shot', async (req, res) => {
     const cleanBase64 = imageBase64.replace(/^data:image\/\w+;base64,/, '');
     const buffer = Buffer.from(cleanBase64, 'base64');
     const targetClient = client || (isJaguarLot(lotNumber) ? 'Jaguar' : 'Mustang');
+    const sourceStation = getLocalStationName();
 
-    const filename = await saveBoxShotToFile(lotNumber, boxNumber, sNum, buffer, blurScore, targetClient);
+    const filename = await saveBoxShotToFile(lotNumber, boxNumber, sNum, buffer, blurScore, targetClient, sourceStation);
     const boxShots = getBoxShots(lotNumber, boxNumber);
 
     broadcastSession('BOX_SHOT_SAVED', {
@@ -6528,7 +7202,8 @@ app.post('/api/boxes/save-shot', async (req, res) => {
             shotNumber: sNum,
             imageBase64,
             blurScore,
-            client: targetClient
+            client: targetClient,
+            sourceStation
           });
         }
         const matchingItems = getManifestItemsForBox(lotNumber, boxNumber);
@@ -6555,137 +7230,150 @@ app.post('/api/boxes/save-shot', async (req, res) => {
   }
 });
 
-// Synchronize all available box shots from peer PC into local storage
+// Synchronize all available box shots from Box Source PCs (e.g. PC 1 & PC 2) into local storage in parallel
 let isSyncingFromPeer = false;
 async function syncAllBoxShotsFromPeer() {
   if (!config.peerSyncEnabled) return 0;
-  const peers = getAllTargetPeers();
+  const peers = getBoxSourcePeers().filter(addr => isPeerAvailable(addr));
   if (peers.length === 0) return 0;
   if (isSyncingFromPeer) return 0;
   isSyncingFromPeer = true;
 
   let totalSyncedCount = 0;
   try {
-    for (const peerAddr of peers) {
-      try {
-        const peerUrl = `http://${peerAddr}/api/boxes/list?all=true`;
-        const res = await fetch(peerUrl, {
-          headers: getLocalHeadersForPeer(),
-          signal: AbortSignal.timeout(3000)
-        }).catch(() => null);
-        if (!res) {
-          markPeerFailure();
-          continue;
-        }
-        markPeerSuccess();
-        if (!res.ok) continue;
+    const peerResults = await Promise.allSettled(
+      peers.map(async (peerAddr) => {
+        try {
+          const peerUrl = `http://${peerAddr}/api/boxes/list?all=true`;
+          const res = await fetch(peerUrl, {
+            headers: getLocalHeadersForPeer(),
+            signal: AbortSignal.timeout(3500)
+          }).catch(() => null);
+          if (!res) {
+            markPeerFailure(peerAddr);
+            return 0;
+          }
+          markPeerSuccess(peerAddr);
+          if (!res.ok) return 0;
 
-        const data = await res.json().catch(() => null);
-        const peerBoxes = (data?.boxes || []).filter(b => b.hasBoxShot || b.hasUnboxShot);
-        if (peerBoxes.length === 0) continue;
+          const data = await res.json().catch(() => null);
+          const peerBoxes = (data?.boxes || []).filter(b => b.hasBoxShot || b.hasUnboxShot);
+          if (peerBoxes.length === 0) return 0;
 
-        let syncedCount = 0;
-        for (const b of peerBoxes) {
-          const isJag = isJaguarLot(b.lotNumber);
-          const targetClient = isJag ? 'Jaguar' : 'Mustang';
-          const targetStorage = config.clientProfiles?.[targetClient]?.storagePath || config.storagePath;
-          const boxDir = path.join(targetStorage, '_boxes', b.boxKey);
-          const metaPath = path.join(boxDir, 'box_meta.json');
-          let localMeta = null;
-          try { if (fs.existsSync(metaPath)) localMeta = fs.readJsonSync(metaPath); } catch (e) {}
+          const peerEntry = peerRegistry.get(peerAddr);
+          let syncedCount = 0;
+          for (const b of peerBoxes) {
+            const isJag = isJaguarLot(b.lotNumber);
+            const targetClient = isJag ? 'Jaguar' : 'Mustang';
+            const targetStorage = config.clientProfiles?.[targetClient]?.storagePath || config.storagePath;
+            const boxDir = path.join(targetStorage, '_boxes', b.boxKey);
+            const metaPath = path.join(boxDir, 'box_meta.json');
+            let localMeta = null;
+            try { if (fs.existsSync(metaPath)) localMeta = fs.readJsonSync(metaPath); } catch (e) {}
 
-          let boxUpdated = false;
+            let boxUpdated = false;
 
-          if (b.hasBoxShot && b.boxShotUrl) {
-            const shot1Target = path.join(boxDir, 'shot_1_box_a.jpg');
-            const peerSavedAt = b.boxMeta?.shots?.[1]?.savedAt;
-            const localSavedAt = localMeta?.shots?.[1]?.savedAt;
-            const isNewer = Boolean(peerSavedAt && localSavedAt && peerSavedAt > localSavedAt);
-            if (!isValidImageFile(shot1Target) || isNewer) {
-              const s1Res = await fetch(`http://${peerAddr}${b.boxShotUrl}`, {
-                headers: getLocalHeadersForPeer(),
-                signal: AbortSignal.timeout(3000)
-              }).catch(() => null);
-              if (s1Res && s1Res.ok) {
-                fs.ensureDirSync(boxDir);
-                const bBuf1 = Buffer.from(await s1Res.arrayBuffer());
-                if (bBuf1.length > 1024) {
-                  await fs.writeFile(shot1Target, bBuf1);
-                  if (config.storagePath && config.storagePath !== targetStorage) {
-                    try {
-                      const mDir = path.join(config.storagePath, '_boxes', b.boxKey);
-                      fs.ensureDirSync(mDir);
-                      await fs.writeFile(path.join(mDir, 'shot_1_box_a.jpg'), bBuf1);
-                    } catch (e) {}
+            if (b.hasBoxShot && b.boxShotUrl) {
+              const shot1Target = path.join(boxDir, 'shot_1_box_a.jpg');
+              const peerSavedAt = b.boxMeta?.shots?.[1]?.savedAt;
+              const localSavedAt = localMeta?.shots?.[1]?.savedAt;
+              const isNewer = Boolean(peerSavedAt && localSavedAt && peerSavedAt > localSavedAt);
+              if (!isValidImageFile(shot1Target) || isNewer) {
+                const s1Res = await fetch(`http://${peerAddr}${b.boxShotUrl}`, {
+                  headers: getLocalHeadersForPeer(),
+                  signal: AbortSignal.timeout(3500)
+                }).catch(() => null);
+                if (s1Res && s1Res.ok) {
+                  fs.ensureDirSync(boxDir);
+                  const bBuf1 = Buffer.from(await s1Res.arrayBuffer());
+                  if (bBuf1.length > 1024) {
+                    await fs.writeFile(shot1Target, bBuf1);
+                    if (config.storagePath && config.storagePath !== targetStorage) {
+                      try {
+                        const mDir = path.join(config.storagePath, '_boxes', b.boxKey);
+                        fs.ensureDirSync(mDir);
+                        await fs.writeFile(path.join(mDir, 'shot_1_box_a.jpg'), bBuf1);
+                      } catch (e) {}
+                    }
+                    syncedCount++;
+                    boxUpdated = true;
                   }
-                  syncedCount++;
-                  boxUpdated = true;
                 }
               }
             }
-          }
 
-          if (b.hasUnboxShot && b.unboxShotUrl) {
-            const shot2Target = path.join(boxDir, 'shot_2_box_b.jpg');
-            const peerSavedAt = b.boxMeta?.shots?.[2]?.savedAt;
-            const localSavedAt = localMeta?.shots?.[2]?.savedAt;
-            const isNewer = Boolean(peerSavedAt && localSavedAt && peerSavedAt > localSavedAt);
-            if (!isValidImageFile(shot2Target) || isNewer) {
-              const s2Res = await fetch(`http://${peerAddr}${b.unboxShotUrl}`, {
-                headers: getLocalHeadersForPeer(),
-                signal: AbortSignal.timeout(3000)
-              }).catch(() => null);
-              if (s2Res && s2Res.ok) {
-                fs.ensureDirSync(boxDir);
-                const bBuf2 = Buffer.from(await s2Res.arrayBuffer());
-                if (bBuf2.length > 1024) {
-                  await fs.writeFile(shot2Target, bBuf2);
-                  if (config.storagePath && config.storagePath !== targetStorage) {
-                    try {
-                      const mDir = path.join(config.storagePath, '_boxes', b.boxKey);
-                      fs.ensureDirSync(mDir);
-                      await fs.writeFile(path.join(mDir, 'shot_2_box_b.jpg'), bBuf2);
-                    } catch (e) {}
+            if (b.hasUnboxShot && b.unboxShotUrl) {
+              const shot2Target = path.join(boxDir, 'shot_2_box_b.jpg');
+              const peerSavedAt = b.boxMeta?.shots?.[2]?.savedAt;
+              const localSavedAt = localMeta?.shots?.[2]?.savedAt;
+              const isNewer = Boolean(peerSavedAt && localSavedAt && peerSavedAt > localSavedAt);
+              if (!isValidImageFile(shot2Target) || isNewer) {
+                const s2Res = await fetch(`http://${peerAddr}${b.unboxShotUrl}`, {
+                  headers: getLocalHeadersForPeer(),
+                  signal: AbortSignal.timeout(3500)
+                }).catch(() => null);
+                if (s2Res && s2Res.ok) {
+                  fs.ensureDirSync(boxDir);
+                  const bBuf2 = Buffer.from(await s2Res.arrayBuffer());
+                  if (bBuf2.length > 1024) {
+                    await fs.writeFile(shot2Target, bBuf2);
+                    if (config.storagePath && config.storagePath !== targetStorage) {
+                      try {
+                        const mDir = path.join(config.storagePath, '_boxes', b.boxKey);
+                        fs.ensureDirSync(mDir);
+                        await fs.writeFile(path.join(mDir, 'shot_2_box_b.jpg'), bBuf2);
+                      } catch (e) {}
+                    }
+                    syncedCount++;
+                    boxUpdated = true;
                   }
-                  syncedCount++;
-                  boxUpdated = true;
                 }
               }
             }
-          }
 
-          // If local box shots were updated, update box_meta.json, notify UI, and propagate to local journals in this box
-          if (boxUpdated) {
-            if (b.boxMeta) {
-              try { await fs.writeJson(metaPath, b.boxMeta, { spaces: 2 }); } catch (e) {}
+            // If local box shots were updated, update box_meta.json, notify UI, and propagate to local journals in this box
+            if (boxUpdated) {
+              const mergedMeta = {
+                ...(b.boxMeta || {}),
+                sourceStation: b.boxMeta?.sourceStation || peerEntry?.stationName || peerAddr.split(':')[0]
+              };
+              try { await fs.writeJson(metaPath, mergedMeta, { spaces: 2 }); } catch (e) {}
               if (config.storagePath && config.storagePath !== targetStorage) {
-                try { await fs.writeJson(path.join(config.storagePath, '_boxes', b.boxKey, 'box_meta.json'), b.boxMeta, { spaces: 2 }); } catch (e) {}
+                try { await fs.writeJson(path.join(config.storagePath, '_boxes', b.boxKey, 'box_meta.json'), mergedMeta, { spaces: 2 }); } catch (e) {}
               }
-            }
-            invalidateBoxesDiskCache();
-            const matchingItems = getManifestItemsForBox(b.lotNumber, b.boxNumber);
-            for (const item of matchingItems) {
-              const itemClean = sanitizeIsbn(item.isbn);
-              const itemFolder = getFolderForIdentifier(itemClean);
-              if (fs.existsSync(itemFolder)) {
-                await applyBoxShotsToIsbn(itemClean, b.lotNumber, b.boxNumber, itemFolder, true);
+              invalidateBoxesDiskCache();
+              const matchingItems = getManifestItemsForBox(b.lotNumber, b.boxNumber);
+              for (const item of matchingItems) {
+                const itemClean = sanitizeIsbn(item.isbn);
+                const itemFolder = getFolderForIdentifier(itemClean);
+                if (fs.existsSync(itemFolder)) {
+                  await applyBoxShotsToIsbn(itemClean, b.lotNumber, b.boxNumber, itemFolder, true);
+                }
               }
+              const updatedBoxShots = getBoxShots(b.lotNumber, b.boxNumber);
+              broadcastSession('BOX_SHOT_SAVED', {
+                lotNumber: b.lotNumber,
+                boxNumber: b.boxNumber,
+                boxShots: updatedBoxShots
+              });
             }
-            const updatedBoxShots = getBoxShots(b.lotNumber, b.boxNumber);
-            broadcastSession('BOX_SHOT_SAVED', {
-              lotNumber: b.lotNumber,
-              boxNumber: b.boxNumber,
-              boxShots: updatedBoxShots
-            });
           }
-        }
 
-        totalSyncedCount += syncedCount;
-      } catch (e) {}
+          return syncedCount;
+        } catch (e) {
+          return 0;
+        }
+      })
+    );
+
+    for (const r of peerResults) {
+      if (r.status === 'fulfilled' && typeof r.value === 'number') {
+        totalSyncedCount += r.value;
+      }
     }
 
     if (totalSyncedCount > 0) {
-      console.log(`[PeerSync] Automatically synchronized ${totalSyncedCount} new box shot(s) from peer PC`);
+      console.log(`[PeerSync] Automatically synchronized ${totalSyncedCount} new box shot(s) from Box Station peer(s)`);
       broadcastSession('PEER_BOXES_SYNCED', { count: totalSyncedCount });
     }
     return totalSyncedCount;
@@ -6805,55 +7493,65 @@ app.post('/api/boxes/undo-shot', async (req, res) => {
   }
 });
 
-// Asynchronous 2-way peer replication helper
+// Asynchronous parallel peer replication helpers (supports 7+ workstations without stalling on offline peers)
 async function replicateToPeer(shotData) {
   if (!config.peerSyncEnabled) return;
-  const peers = getAllTargetPeers();
-  for (const peerAddr of peers) {
-    try {
-      const peerUrl = `http://${peerAddr}/api/sync/receive-shot`;
-      const res = await fetch(peerUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getLocalHeadersForPeer() },
-        body: JSON.stringify({ ...shotData, isReplication: true }),
-        signal: AbortSignal.timeout(6000)
-      });
-      if (res.ok) {
-        markPeerSuccess();
-      } else {
-        console.warn(`[PeerSync] Replicating to ${peerUrl} status: ${res.status}`);
+  const peers = getAllTargetPeers().filter(addr => isPeerAvailable(addr));
+  if (peers.length === 0) return;
+
+  await Promise.allSettled(
+    peers.map(async (peerAddr) => {
+      try {
+        const peerUrl = `http://${peerAddr}/api/sync/receive-shot`;
+        const res = await fetch(peerUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...getLocalHeadersForPeer() },
+          body: JSON.stringify({ ...shotData, isReplication: true }),
+          signal: AbortSignal.timeout(6000)
+        });
+        if (res.ok) {
+          markPeerSuccess(peerAddr);
+        } else {
+          console.warn(`[PeerSync] Replicating to ${peerUrl} status: ${res.status}`);
+        }
+      } catch (err) {
+        markPeerFailure(peerAddr);
+        console.warn(`[PeerSync] Could not replicate shot to peer ${peerAddr}:`, err.message);
       }
-    } catch (err) {
-      markPeerFailure();
-      console.warn(`[PeerSync] Could not replicate shot to peer ${peerAddr}:`, err.message);
-    }
-  }
+    })
+  );
 }
 
 async function replicateBoxShotToPeer(boxShotData) {
   if (!config.peerSyncEnabled) return;
   const isJag = isJaguarLot(boxShotData.lotNumber);
   const client = boxShotData.client || (isJag ? 'Jaguar' : 'Mustang');
-  const peers = getAllTargetPeers();
-  for (const peerAddr of peers) {
-    try {
-      const peerUrl = `http://${peerAddr}/api/sync/receive-box-shot`;
-      const res = await fetch(peerUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...getLocalHeadersForPeer() },
-        body: JSON.stringify({ ...boxShotData, client, isReplication: true }),
-        signal: AbortSignal.timeout(6000)
-      });
-      if (res.ok) {
-        markPeerSuccess();
-      } else {
-        console.warn(`[PeerSync] Replicating box shot to ${peerUrl} status: ${res.status}`);
+  const sourceStation = boxShotData.sourceStation || getLocalStationName();
+  const peers = getAllTargetPeers().filter(addr => isPeerAvailable(addr));
+  if (peers.length === 0) return;
+
+  // Broadcast Box A & Box B simultaneously to all Book PCs (PC 3-7) and peer Box PC (PC 1/PC 2)
+  await Promise.allSettled(
+    peers.map(async (peerAddr) => {
+      try {
+        const peerUrl = `http://${peerAddr}/api/sync/receive-box-shot`;
+        const res = await fetch(peerUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...getLocalHeadersForPeer() },
+          body: JSON.stringify({ ...boxShotData, client, sourceStation, isReplication: true }),
+          signal: AbortSignal.timeout(6000)
+        });
+        if (res.ok) {
+          markPeerSuccess(peerAddr);
+        } else {
+          console.warn(`[PeerSync] Replicating box shot to ${peerUrl} status: ${res.status}`);
+        }
+      } catch (err) {
+        markPeerFailure(peerAddr);
+        console.warn(`[PeerSync] Could not replicate box shot to peer ${peerAddr}:`, err.message);
       }
-    } catch (err) {
-      markPeerFailure();
-      console.warn(`[PeerSync] Could not replicate box shot to peer ${peerAddr}:`, err.message);
-    }
-  }
+    })
+  );
 }
 
 // -------------------------------------------------------------
@@ -7022,14 +7720,63 @@ app.post('/api/sync/pull-lot', async (req, res) => {
 });
 
 app.get('/api/sync/status', (req, res) => {
+  const peers = getDetailedPeerList();
+  const reachableCount = peers.filter(p => p.reachable).length;
+  const boxPeerCount = peers.filter(p => p.reachable && p.isBoxSource).length;
   res.json({
     peerSyncEnabled: Boolean(config.peerSyncEnabled),
+    peerSyncMode: config.peerSyncMode || 'box_only',
+    stationName: getLocalStationName(),
+    stationRole: config.stationRole || 'box_level',
     peerIp: config.peerIp || '',
+    peerIps: getManualPeerAddrs(),
     peerPort: config.peerPort || 3001,
-    isReachable: isPeerReachable(),
+    isReachable: reachableCount > 0,
+    reachableCount,
+    boxPeerCount,
+    peers,
     discoveredPeers: Array.from(discoveredPeers),
     localIps: getNetworkIps()
   });
+});
+
+app.post('/api/sync/set-station', (req, res) => {
+  try {
+    const { stationRole, stationName, peerSyncMode } = req.body || {};
+    if (stationRole === 'box_level' || stationRole === 'book_level' || stationRole === 'all_in_one' || stationRole === 'box_spine') {
+      config.stationRole = stationRole;
+    }
+    if (typeof stationName === 'string') {
+      config.stationName = stationName.trim();
+    }
+    if (peerSyncMode === 'box_only' || peerSyncMode === 'full_mirror') {
+      config.peerSyncMode = peerSyncMode;
+    }
+    saveConfig();
+
+    // Immediately broadcast an updated UDP beacon so other PCs learn this PC's updated role/name without waiting 4s
+    if (udpSocket && config.peerSyncEnabled) {
+      try {
+        const beacon = Buffer.from(JSON.stringify({
+          app: 'JournalInventory',
+          port: PORT,
+          host: os.hostname(),
+          stationName: getLocalStationName(),
+          stationRole: config.stationRole || 'box_level'
+        }));
+        udpSocket.send(beacon, 0, beacon.length, UDP_DISCOVERY_PORT, '255.255.255.255', () => {});
+      } catch (e) {}
+    }
+
+    res.json({
+      success: true,
+      stationName: getLocalStationName(),
+      stationRole: config.stationRole,
+      peerSyncMode: config.peerSyncMode
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 app.post('/api/sync/toggle', async (req, res) => {
@@ -7040,6 +7787,7 @@ app.post('/api/sync/toggle', async (req, res) => {
 
     broadcastSession('PEER_SYNC_TOGGLED', {
       peerSyncEnabled: config.peerSyncEnabled,
+      peerSyncMode: config.peerSyncMode || 'box_only',
       peerIp: config.peerIp || '',
       peerPort: config.peerPort || 3001,
       isReachable: isPeerReachable()
@@ -7047,14 +7795,31 @@ app.post('/api/sync/toggle', async (req, res) => {
 
     if (config.peerSyncEnabled) {
       setImmediate(async () => {
-        if (config.peerIp) {
-          try {
-            const testRes = await fetch(`http://${config.peerIp}:${config.peerPort || 3001}/api/health`, { signal: AbortSignal.timeout(2000) });
-            if (testRes.ok) markPeerSuccess();
-          } catch (e) {}
-        }
-        syncAllJournalsFromPeer().catch(() => {});
+        const targets = getAllTargetPeers();
+        await Promise.allSettled(
+          targets.map(async (peerAddr) => {
+            try {
+              const testRes = await fetch(`http://${peerAddr}/api/health`, {
+                headers: getLocalHeadersForPeer(),
+                signal: AbortSignal.timeout(2000)
+              });
+              if (testRes.ok) {
+                const h = await testRes.json().catch(() => ({}));
+                markPeerSuccess(peerAddr, {
+                  hostname: h.hostname || '',
+                  stationName: h.stationName || '',
+                  stationRole: h.stationRole || ''
+                });
+              }
+            } catch (e) {
+              markPeerFailure(peerAddr);
+            }
+          })
+        );
         syncAllBoxShotsFromPeer().catch(() => {});
+        if (config.peerSyncMode === 'full_mirror') {
+          syncAllJournalsFromPeer().catch(() => {});
+        }
       });
     }
 
@@ -7068,35 +7833,117 @@ app.post('/api/sync/toggle', async (req, res) => {
   }
 });
 
+async function addAndProbePeer(rawIp, rawPort = 3001) {
+  const peerAddr = normalizePeerAddr(String(rawIp || ''), parseInt(rawPort, 10) || 3001);
+  if (!peerAddr) {
+    return { error: 'Valid LAN IP address (not this PC or localhost) is required' };
+  }
+  const [cleanIp, portStr] = peerAddr.split(':');
+  const parsedPort = parseInt(portStr, 10) || 3001;
+
+  if (!Array.isArray(config.peerIps)) config.peerIps = [];
+  if (!config.peerIps.includes(peerAddr)) {
+    config.peerIps.push(peerAddr);
+  }
+  config.peerIp = cleanIp;
+  config.peerPort = parsedPort;
+  config.peerSyncEnabled = true;
+  registerPeer(peerAddr, { source: 'manual', touchLastSeen: false });
+  saveConfig();
+
+  let reachable = false;
+  let health = {};
+  try {
+    const testRes = await fetch(`http://${peerAddr}/api/health`, {
+      headers: getLocalHeadersForPeer(),
+      signal: AbortSignal.timeout(3000)
+    });
+    reachable = testRes.ok;
+    if (reachable) {
+      health = await testRes.json().catch(() => ({}));
+      markPeerSuccess(peerAddr, {
+        hostname: health.hostname || '',
+        stationName: health.stationName || '',
+        stationRole: health.stationRole || '',
+        source: 'manual'
+      });
+    } else {
+      markPeerFailure(peerAddr);
+    }
+  } catch (e) {
+    markPeerFailure(peerAddr);
+  }
+
+  if (reachable) {
+    setImmediate(() => {
+      syncAllBoxShotsFromPeer().catch(() => {});
+      if (config.peerSyncMode === 'full_mirror') {
+        syncAllJournalsFromPeer().catch(() => {});
+      }
+    });
+  }
+
+  broadcastSession('PEER_CONNECTED', {
+    peerIp: cleanIp,
+    peerPort: parsedPort,
+    stationName: health.stationName || '',
+    stationRole: health.stationRole || '',
+    reachable
+  });
+
+  return {
+    success: true,
+    address: peerAddr,
+    peerIp: cleanIp,
+    peerPort: parsedPort,
+    stationName: health.stationName || '',
+    stationRole: health.stationRole || '',
+    reachable,
+    peers: getDetailedPeerList()
+  };
+}
+
 app.post('/api/sync/set-peer', async (req, res) => {
   try {
     const { peerIp, peerPort = 3001 } = req.body;
     if (!peerIp) return res.status(400).json({ error: 'peerIp is required' });
-    const cleanIp = String(peerIp).trim();
-    config.peerIp = cleanIp;
-    config.peerPort = parseInt(peerPort, 10) || 3001;
-    config.peerSyncEnabled = true;
-    discoveredPeers.add(`${cleanIp}:${config.peerPort}`);
+    const result = await addAndProbePeer(peerIp, peerPort);
+    if (result.error) return res.status(400).json({ error: result.error });
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/sync/add-peer', async (req, res) => {
+  try {
+    const { peerIp, peerPort = 3001 } = req.body;
+    if (!peerIp) return res.status(400).json({ error: 'peerIp is required' });
+    const result = await addAndProbePeer(peerIp, peerPort);
+    if (result.error) return res.status(400).json({ error: result.error });
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/sync/remove-peer', (req, res) => {
+  try {
+    const { address, peerIp } = req.body || {};
+    const target = normalizePeerAddr(String(address || peerIp || ''), config.peerPort || 3001);
+    if (!target) return res.status(400).json({ error: 'address or peerIp is required' });
+
+    if (Array.isArray(config.peerIps)) {
+      config.peerIps = config.peerIps.filter(p => normalizePeerAddr(p, config.peerPort || 3001) !== target);
+    }
+    if (normalizePeerAddr(config.peerIp, config.peerPort || 3001) === target) {
+      config.peerIp = config.peerIps[0] ? config.peerIps[0].split(':')[0] : '';
+    }
+    discoveredPeers.delete(target);
+    peerRegistry.delete(target);
     saveConfig();
 
-    let reachable = false;
-    try {
-      const testRes = await fetch(`http://${cleanIp}:${config.peerPort}/api/health`, { signal: AbortSignal.timeout(3000) });
-      reachable = testRes.ok;
-      if (reachable) markPeerSuccess();
-    } catch (e) {
-      markPeerFailure();
-    }
-
-    if (reachable) {
-      setImmediate(() => {
-        syncAllJournalsFromPeer().catch(() => {});
-        syncAllBoxShotsFromPeer().catch(() => {});
-      });
-    }
-
-    broadcastSession('PEER_CONNECTED', { peerIp: cleanIp, peerPort: config.peerPort, reachable });
-    res.json({ success: true, peerIp: cleanIp, peerPort: config.peerPort, reachable });
+    res.json({ success: true, removed: target, peers: getDetailedPeerList() });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -7105,7 +7952,13 @@ app.post('/api/sync/set-peer', async (req, res) => {
 app.post('/api/sync/scan-peers', async (req, res) => {
   try {
     const found = await scanLocalSubnetForPeers();
-    res.json({ success: true, count: found.length, peers: Array.from(discoveredPeers), localIps: getNetworkIps() });
+    res.json({
+      success: true,
+      count: found.length,
+      peers: getDetailedPeerList(),
+      discoveredPeers: Array.from(discoveredPeers),
+      localIps: getNetworkIps()
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -7122,7 +7975,7 @@ app.all('/api/sync/pull-boxes', async (req, res) => {
 
 app.post('/api/sync/receive-box-shot', async (req, res) => {
   try {
-    const { lotNumber, boxNumber, shotNumber, imageBase64, blurScore, client } = req.body;
+    const { lotNumber, boxNumber, shotNumber, imageBase64, blurScore, client, sourceStation } = req.body;
     const sNum = parseInt(shotNumber, 10);
     if (!boxNumber || !imageBase64 || (sNum !== 1 && sNum !== 2)) {
       return res.status(400).json({ error: 'Valid boxNumber and shotNumber required' });
@@ -7130,7 +7983,11 @@ app.post('/api/sync/receive-box-shot', async (req, res) => {
     const cleanBase64 = imageBase64.replace(/^data:image\/\w+;base64,/, '');
     const buffer = Buffer.from(cleanBase64, 'base64');
     const targetClient = client || (isJaguarLot(lotNumber) ? 'Jaguar' : 'Mustang');
-    await saveBoxShotToFile(lotNumber, boxNumber, sNum, buffer, blurScore, targetClient);
+    const resolvedSourceStation =
+      (sourceStation && String(sourceStation).trim()) ||
+      (typeof req.headers['x-peer-station'] === 'string' && req.headers['x-peer-station'].trim()) ||
+      'Box Station';
+    await saveBoxShotToFile(lotNumber, boxNumber, sNum, buffer, blurScore, targetClient, resolvedSourceStation);
     const boxShots = getBoxShots(lotNumber, boxNumber);
 
     // If current session on this PC is working on this box, update live session state too
@@ -7308,12 +8165,7 @@ app.post('/api/sync/receive-shot', async (req, res) => {
       currentStep: nextStep
     });
 
-    const repItemClient = getItemClient(cleanIsbn, metadata);
-    const repItemEff = getEffectiveS3Config({}, repItemClient);
-    if (isRepComplete && repItemEff.isConfigured && repItemEff.s3Enabled) {
-      enqueueS3Upload(cleanIsbn, false, true);
-    }
-
+    // Do NOT auto-enqueue S3 upload for replicated shots — the capturing PC uploads once to avoid duplicate S3 uploads across 7 PCs.
     res.json({ success: true, replicated: true, isbn: cleanIsbn, shotNumber: sNum, isComplete: isRepComplete });
   } catch (err) {
     res.status(500).json({ error: 'Failed to save replicated photo', details: err.message });
@@ -8118,6 +8970,713 @@ app.delete('/api/gallery/:isbn', async (req, res) => {
   }
 });
 
+// =============================================================
+// BOOK PHYSICAL INSPECTION & ARUN PRE-PROCESSING REPORT APIs
+// =============================================================
+
+// 1. List available Lots + DB info + recent auto-generated reports
+app.get('/api/inspections/lots', async (req, res) => {
+  try {
+    const client = req.query.client || config.activeClient || 'Jaguar';
+    const isMustang = client.toLowerCase() === 'mustang';
+    const lotSet = new Set();
+
+    // Always surface Lot-160J, Lot-159J, Lot-156J for Jaguar
+    if (!isMustang) {
+      lotSet.add('Lot-160J');
+      lotSet.add('Lot-159J');
+      lotSet.add('Lot-156J');
+    } else {
+      lotSet.add('JournalVerificationImages');
+    }
+
+    // Add lots from manifest
+    for (const item of (manifestData.items || [])) {
+      const lot = String(item.lotNumber || '').trim();
+      if (!lot) continue;
+      const itemIsJag = isJaguarLot(lot, undefined, item.client);
+      if ((!isMustang && itemIsJag) || (isMustang && !itemIsJag)) {
+        lotSet.add(lot);
+      }
+    }
+
+    // Add lots from existing DB inspections
+    for (const rec of listInspections({ client })) {
+      if (rec.lotNumber) lotSet.add(rec.lotNumber);
+    }
+
+    const lots = Array.from(lotSet).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+    const reports = getLatestGeneratedReports();
+
+    res.json({
+      client,
+      lots,
+      dbInfo: getDbInfo(),
+      latestReports: reports,
+      dispositions: FINAL_DISPOSITIONS,
+      checklistKeys: CHECKLIST_KEYS
+    });
+  } catch (err) {
+    console.error('[Inspections Lots Error]', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 2. Unified Lot Inspection Queue (Manifest + S3 Photos + Local Proofs + DB Inspection Status)
+app.get('/api/inspections/queue', async (req, res) => {
+  try {
+    const client = req.query.client || config.activeClient || 'Jaguar';
+    const isMustang = client.toLowerCase() === 'mustang';
+    const lotNumber = String(req.query.lotNumber || (isMustang ? 'JournalVerificationImages' : 'Lot-159J')).trim();
+    const filter = String(req.query.filter || 'all').toLowerCase(); // all | pending | inspected | ok | held | missing_edition
+    const search = String(req.query.search || '').trim().toLowerCase();
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(200, Math.max(10, parseInt(req.query.limit, 10) || 60));
+
+    const bucket = isMustang ? 'innoscanmussgp1-s3' : 'innoscanjagjx1-s3';
+    const prefix = isMustang ? 'innoscanmussgp1/JournalVerificationImages/' : `Phase-09/${lotNumber}/`;
+
+    let s3Map = new Map();
+    try {
+      const s3Data = await loadS3ExplorerData({ targetBucket: bucket, basePrefix: prefix, forceRefresh: false, client: isMustang ? 'Mustang' : 'Jaguar' });
+      s3Map = s3Data.isbns || new Map();
+    } catch (e) {
+      // Lot may not have S3 objects yet (e.g., new Lot-160J)
+    }
+
+    // Build DB inspection lookup
+    const dbLotInspections = listInspections({ lotNumber });
+    const dbAllInspections = listInspections();
+    const dbByIsbn = new Map();
+    for (const r of dbAllInspections) {
+      if (!dbByIsbn.has(r.isbn)) dbByIsbn.set(r.isbn, r);
+      if (r.baseIsbn && !dbByIsbn.has(r.baseIsbn)) dbByIsbn.set(r.baseIsbn, r);
+    }
+    for (const r of dbLotInspections) {
+      dbByIsbn.set(r.isbn, r);
+      if (r.baseIsbn) dbByIsbn.set(r.baseIsbn, r);
+    }
+
+    // Build Manifest lookup for this lot
+    const manifestItems = (manifestData.items || []).filter(it => {
+      if (isMustang) {
+        return (it.client || '').toLowerCase() === 'mustang' || (it.reason || '').toLowerCase().includes('mustang');
+      }
+      return isMatchingBoxNumber(it.lotNumber || '', lotNumber);
+    });
+    const manifestByIsbn = new Map();
+    for (const m of manifestItems) {
+      const key = String(m.isbn || '').trim();
+      if (key) manifestByIsbn.set(key, m);
+    }
+
+    // Merge all sources: S3 + Manifest + DB Inspections
+    const mergedMap = new Map();
+
+    // Source A: Manifest items for this lot
+    for (const m of manifestItems) {
+      const isbn = String(m.isbn || '').trim();
+      if (!isbn) continue;
+      mergedMap.set(isbn, { isbn, manifest: m, s3: s3Map.get(isbn) || null, db: dbByIsbn.get(isbn) || null });
+    }
+
+    // Source B: S3 items not in manifest
+    for (const [isbn, s3Entry] of s3Map.entries()) {
+      if (!mergedMap.has(isbn)) {
+        mergedMap.set(isbn, { isbn, manifest: manifestByIsbn.get(isbn) || null, s3: s3Entry, db: dbByIsbn.get(isbn) || null });
+      }
+    }
+
+    // Source C: DB inspected items in this lot (including Excess / Others)
+    for (const rec of dbLotInspections) {
+      if (!mergedMap.has(rec.isbn)) {
+        mergedMap.set(rec.isbn, { isbn: rec.isbn, manifest: manifestByIsbn.get(rec.isbn) || null, s3: s3Map.get(rec.isbn) || null, db: rec });
+      }
+    }
+
+    const queueAll = [];
+    let stats = {
+      total: 0,
+      inspected: 0,
+      pending: 0,
+      okForScanning: 0,
+      heldOrRejected: 0,
+      missingEditionNotice: 0,
+      withS3Images: 0,
+      excessCount: 0
+    };
+
+    for (const [isbn, entry] of mergedMap.entries()) {
+      const m = entry.manifest || {};
+      const s3 = entry.s3;
+      const db = entry.db;
+
+      const partsCount = s3 ? (s3.partsCount || detectPartsCount(s3.files)) : (parseInt(db?.part || m.parts, 10) || 1);
+      const canonicalFiles = s3 ? (s3.canonicalFiles || getCanonicalJournalFiles(s3.files, partsCount)) : [];
+      const shots = s3
+        ? (s3.shots || verifyJournalShots(s3.files, partsCount))
+        : { frontCover: false, backCover: false, titlePage: false, spine: false, editionNotice: false, boxA: false, boxB: false, allComplete: false, allPartsComplete: false };
+
+      const s3PhotoPaths = s3 ? buildS3PhotoPathsFromFiles(bucket, canonicalFiles) : (db?.s3PhotoPaths || buildS3PhotoPathsFromFiles(bucket, []));
+      const photos = canonicalFiles.map((f) => ({
+        filename: f.filename,
+        key: f.key,
+        size: f.size || 0,
+        shotType: getShotType(f.filename),
+        part: getPartNumber(f.filename),
+        s3Uri: `s3://${bucket}/${f.key}`,
+        previewUrl: `/api/s3/image-proxy?bucket=${encodeURIComponent(bucket)}&key=${encodeURIComponent(f.key)}`
+      }));
+
+      // Fallback to local disk proofs if no S3 photos exist yet
+      let localFolder = null;
+      if (photos.length === 0) {
+        const localDir = path.join(config.storagePath, sanitizeIsbn(isbn));
+        if (fs.existsSync(localDir)) {
+          localFolder = localDir;
+          try {
+            const localFiles = fs.readdirSync(localDir).filter(f => /\.(jpg|jpeg|png|webp)$/i.test(f));
+            for (const lf of localFiles) {
+              const st = getShotType(lf);
+              photos.push({
+                filename: lf,
+                key: lf,
+                size: 0,
+                shotType: st,
+                part: getPartNumber(lf),
+                s3Uri: db?.imageVerificationPath ? `${db.imageVerificationPath.replace(/\/$/, '')}/${lf}` : '',
+                previewUrl: `/proofs/${encodeURIComponent(sanitizeIsbn(isbn))}/${encodeURIComponent(lf)}`
+              });
+              if (st === 'front') shots.frontCover = true;
+              if (st === 'back') shots.backCover = true;
+              if (st === 'title') shots.titlePage = true;
+              if (st === 'spine') shots.spine = true;
+              if (st === 'edition') shots.editionNotice = true;
+              if (st === 'boxA') shots.boxA = true;
+              if (st === 'boxB') shots.boxB = true;
+            }
+          } catch {}
+        }
+      }
+
+      const journalName = db?.journalName || m.title || m.journalName || (s3 ? 'Captured Journal' : '');
+      const printIssn = db?.printIssn || m.printIssn || '';
+      const publisher = db?.publisher || m.publisher || '';
+      const pubYear = db?.pubYear || m.publicationYear || '';
+      const volume = db?.volume || m.volume || '';
+      const manifestIssue = m.issues || '';
+      const issue = db?.issue || manifestIssue || '';
+      const boxNumber = db?.boxNumber || m.boxNumber || '';
+      const imageVerificationPath = s3?.s3Path || db?.imageVerificationPath || (localFolder ? `s3://${bucket}/${prefix}${isbn}/` : '');
+
+      stats.total++;
+      if (s3) stats.withS3Images++;
+      if (!shots.editionNotice && photos.length > 0) stats.missingEditionNotice++;
+      if (db) {
+        stats.inspected++;
+        if (db.finalDisposition === 'OK for Scanning' && db.releaseForScanning) {
+          stats.okForScanning++;
+        } else {
+          stats.heldOrRejected++;
+        }
+        if ((db.finalDisposition || '').toLowerCase().startsWith('excess')) {
+          stats.excessCount++;
+        }
+      } else {
+        stats.pending++;
+      }
+
+      const itemObj = {
+        sNo: m.sNo ? parseInt(m.sNo, 10) : 999999,
+        isbn,
+        lotNumber: db?.lotNumber || m.lotNumber || lotNumber,
+        boxNumber,
+        part: db?.part || String(partsCount || 1),
+        partsCount,
+        client: db?.client || client,
+        printIssn,
+        journalName,
+        publisher,
+        pubYear: String(pubYear),
+        volume: String(volume),
+        issue: String(issue),
+        manifestIssue: String(manifestIssue),
+        imageVerificationPath,
+        s3PhotoPaths,
+        photos,
+        shots: {
+          frontCover: Boolean(shots.frontCover),
+          backCover: Boolean(shots.backCover),
+          titlePage: Boolean(shots.titlePage),
+          spine: Boolean(shots.spine),
+          editionNotice: Boolean(shots.editionNotice),
+          boxA: Boolean(shots.boxA),
+          boxB: Boolean(shots.boxB),
+          allComplete: Boolean(shots.allComplete)
+        },
+        hasS3Images: Boolean(s3),
+        inManifest: Boolean(entry.manifest),
+        captureDate: s3?.date || '',
+        inspection: db || null
+      };
+
+      // Filter
+      if (filter === 'pending' && db) continue;
+      if (filter === 'inspected' && !db) continue;
+      if (filter === 'ok' && !(db && db.finalDisposition === 'OK for Scanning' && db.releaseForScanning)) continue;
+      if (filter === 'held' && !(db && !(db.finalDisposition === 'OK for Scanning' && db.releaseForScanning))) continue;
+      if (filter === 'missing_edition' && shots.editionNotice) continue;
+
+      if (search) {
+        const hay = `${isbn} ${journalName} ${printIssn} ${boxNumber} ${publisher} ${db?.finalDisposition || ''} ${db?.phRemarks || ''}`.toLowerCase();
+        if (!hay.includes(search)) continue;
+      }
+
+      queueAll.push(itemObj);
+    }
+
+    // Sort: S3 items with missing edition or pending first, or by sNo
+    queueAll.sort((a, b) => (a.sNo - b.sNo) || a.isbn.localeCompare(b.isbn));
+
+    const totalFiltered = queueAll.length;
+    const startIdx = (page - 1) * limit;
+    const items = queueAll.slice(startIdx, startIdx + limit);
+    const latestReports = getLatestGeneratedReports(lotNumber);
+
+    res.json({
+      lotNumber,
+      client,
+      items,
+      total: totalFiltered,
+      page,
+      limit,
+      totalPages: Math.ceil(totalFiltered / limit) || 1,
+      stats,
+      lotGateReady: stats.total > 0 && stats.pending === 0 && stats.heldOrRejected === 0,
+      latestAutoReport: latestReports[0] || null,
+      dbInfo: getDbInfo()
+    });
+  } catch (err) {
+    console.error('[Inspections Queue Error]', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 3. Duplicate Check + Lookup for a specific ISBN / Title+Volume+Issue
+app.get('/api/inspections/lookup/:isbn', async (req, res) => {
+  try {
+    const cleanIsbn = String(req.params.isbn || '').trim();
+    const journalName = String(req.query.journalName || '').trim();
+    const volume = String(req.query.volume || '').trim();
+    const issue = String(req.query.issue || '').trim();
+    const printIssn = String(req.query.printIssn || '').trim();
+
+    const existingInspections = getInspectionsByIsbn(cleanIsbn);
+    const manifestMatch = findManifestItem(cleanIsbn) || findManifestItem(getBaseIsbn(cleanIsbn)) || null;
+
+    const effTitle = journalName || manifestMatch?.title || '';
+    const effVol = volume || manifestMatch?.volume || '';
+    const effIss = issue || manifestMatch?.issues || '';
+    const effIssn = printIssn || manifestMatch?.printIssn || '';
+
+    const dbDuplicates = findDuplicateInspections({
+      isbn: cleanIsbn,
+      journalName: effTitle,
+      volume: effVol,
+      issue: effIss,
+      printIssn: effIssn
+    });
+
+    // Also check manifest for same Title/ISSN + Volume + Issue under a different ISBN
+    const manifestDuplicates = [];
+    if ((effTitle || effIssn) && effVol && effIss) {
+      const nTitle = effTitle.toLowerCase();
+      const nIssn = effIssn.toLowerCase();
+      const nVol = String(effVol).toLowerCase();
+      const nIss = String(effIss).toLowerCase();
+      for (const m of (manifestData.items || [])) {
+        const mIsbn = String(m.isbn || '').trim();
+        if (mIsbn === cleanIsbn) continue;
+        const sameJ = (nTitle && (m.title || '').toLowerCase() === nTitle) || (nIssn && (m.printIssn || '').toLowerCase() === nIssn);
+        if (sameJ && String(m.volume || '').toLowerCase() === nVol && String(m.issues || '').toLowerCase() === nIss) {
+          manifestDuplicates.push({
+            isbn: mIsbn,
+            lotNumber: m.lotNumber || '',
+            boxNumber: m.boxNumber || '',
+            title: m.title || '',
+            volume: m.volume || '',
+            issue: m.issues || '',
+            source: 'Manifest'
+          });
+          if (manifestDuplicates.length >= 10) break;
+        }
+      }
+    }
+
+    res.json({
+      isbn: cleanIsbn,
+      existingInspections,
+      manifestMatch,
+      duplicateMatches: [
+        ...dbDuplicates.map(d => ({
+          isbn: d.isbn,
+          lotNumber: d.lotNumber,
+          boxNumber: d.boxNumber,
+          title: d.journalName,
+          volume: d.volume,
+          issue: d.issue,
+          finalDisposition: d.finalDisposition,
+          source: 'Inspection DB'
+        })),
+        ...manifestDuplicates
+      ]
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 4. List all saved inspections from SQLite DB
+app.get('/api/inspections', (req, res) => {
+  try {
+    const items = listInspections({
+      lotNumber: req.query.lotNumber || '',
+      client: req.query.client || '',
+      disposition: req.query.disposition || '',
+      search: req.query.search || ''
+    });
+    res.json({ items, total: items.length, dbInfo: getDbInfo() });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 5. Save / Update Physical Book Inspection to SQLite DB + Auto-Generate Arun's Inventory Report
+app.post('/api/inspections', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const isbn = String(body.isbn || '').trim();
+    const finalDisposition = String(body.finalDisposition || '').trim();
+    const checklist = body.checklist || {};
+    const phRemarks = String(body.phRemarks || '').trim();
+
+    if (!isbn) {
+      return res.status(400).json({ error: 'ISBN / Identifier is required.' });
+    }
+    if (!finalDisposition || !FINAL_DISPOSITIONS.includes(finalDisposition)) {
+      return res.status(400).json({ error: 'Please select a valid Final Disposition from the checklist.' });
+    }
+
+    // Verify all 12 checklist items are explicitly marked Pass or Fail
+    const unanswered = CHECKLIST_KEYS.filter(k => checklist[k] !== 'pass' && checklist[k] !== 'fail');
+    if (unanswered.length > 0) {
+      return res.status(400).json({
+        error: `Please complete all 12 inspection checklist items (${unanswered.length} remaining).`,
+        unanswered
+      });
+    }
+
+    const failedItems = CHECKLIST_KEYS.filter(k => checklist[k] === 'fail');
+
+    // Enforce Guideline Rule: Only journals passing ALL checklist items may be marked "OK for Scanning"
+    if (finalDisposition === 'OK for Scanning' && failedItems.length > 0) {
+      return res.status(400).json({
+        error: 'Cannot mark as "OK for Scanning" while one or more checklist items are marked Fail. Please place on Hold or select the appropriate rejection disposition.',
+        failedItems
+      });
+    }
+
+    // Enforce Guideline Rule: Record reason and supporting evidence for every rejected or held journal
+    if (finalDisposition !== 'OK for Scanning' && phRemarks.length < 3) {
+      return res.status(400).json({
+        error: 'PH Remarks (reason and supporting evidence) are mandatory for every held, rejected, or exception journal.'
+      });
+    }
+
+    const saved = upsertInspection({
+      ...body,
+      isbn,
+      baseIsbn: getBaseIsbn(isbn),
+      station: body.station || config.watermarkStation || os.hostname() || 'Station-01'
+    });
+
+    // Automatically regenerate Arun's Pre-Processing Inventory Report for this lot!
+    let autoReport = null;
+    try {
+      autoReport = await autoGenerateArunInventoryReport(
+        saved.lotNumber || 'Lot-160J',
+        saved.client || config.activeClient || 'Jaguar',
+        'auto_inspection_save'
+      );
+    } catch (repErr) {
+      console.warn('[Auto Report Warning]', repErr.message);
+    }
+
+    res.json({
+      success: true,
+      inspection: saved,
+      autoReport
+    });
+  } catch (err) {
+    console.error('[Save Inspection Error]', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Debounced background scheduler for Arun's Pre-Processing Inventory Report
+// Prevents heavy synchronous XLSX serialization from blocking ISBN scan / init-isbn requests
+const autoReportTimers = new Map();
+function scheduleAutoGenerateArunReport(lotNumber, client = 'Jaguar', triggerReason = 'scan_modal_verified') {
+  const key = `${client}::${lotNumber || 'Lot-160J'}`;
+  if (autoReportTimers.has(key)) {
+    clearTimeout(autoReportTimers.get(key));
+  }
+  const timer = setTimeout(() => {
+    autoReportTimers.delete(key);
+    autoGenerateArunInventoryReport(lotNumber || 'Lot-160J', client, triggerReason)
+      .catch((err) => console.warn('[Auto Report Background Warning]', err.message));
+  }, 5000);
+  autoReportTimers.set(key, timer);
+}
+
+// 5b. Save Physical Details Verification from Scan Modal (OK for Scanning OR Multi-Hold Discrepancies)
+app.post('/api/verify-physical', async (req, res) => {
+  try {
+    const body = req.body || {};
+    const isbn = String(body.isbn || '').trim();
+    const status = String(body.status || 'ok').toLowerCase(); // 'ok' | 'hold'
+    const client = String(body.client || config.activeClient || 'Jaguar').trim();
+    const lotNumber = String(body.lotNumber || '').trim();
+    const boxNumber = String(body.boxNumber || '').trim();
+    const manifestDetails = body.manifestDetails || {};
+    const holdReasons = Array.isArray(body.holdReasons) ? body.holdReasons : [];
+    const correctedValues = body.correctedValues || {};
+    const additionalRemarks = String(body.additionalRemarks || '').trim();
+
+    if (!isbn) {
+      return res.status(400).json({ error: 'ISBN is required.' });
+    }
+
+    // Build 12-item checklist state from verification modal decision
+    const checklist = {};
+    for (const key of CHECKLIST_KEYS) checklist[key] = 'pass';
+
+    let finalDisposition = 'OK for Scanning';
+    let phRemarks = additionalRemarks || 'All physical details verified against manifest — OK for Scanning.';
+
+    let effIssn = String(manifestDetails.printIssn || '').trim();
+    let effYear = String(manifestDetails.publicationYear || '').trim();
+    let effVol = String(manifestDetails.volume || '').trim();
+    let effIssue = String(manifestDetails.issue || '').trim();
+    let effPub = String(manifestDetails.publisher || '').trim();
+    let effPart = String(manifestDetails.partsInPackingList ?? '1');
+
+    if (status === 'hold') {
+      if (holdReasons.length === 0) {
+        return res.status(400).json({ error: 'Select at least one Hold reason.' });
+      }
+
+      const reasonSummaryParts = [];
+      const reasonMeta = {
+        wrong_issn: { label: 'Wrong Print ISSN', manifest: manifestDetails.printIssn || '—' },
+        wrong_year: { label: 'Wrong Year', manifest: manifestDetails.publicationYear || '—' },
+        wrong_volume: { label: 'Wrong Volume', manifest: manifestDetails.volume || '—' },
+        wrong_issue: { label: 'Wrong Issue', manifest: manifestDetails.issue || '—' },
+        wrong_publisher: { label: 'Wrong Publisher', manifest: manifestDetails.publisher || '—' },
+        no_part_in_manifest: { label: 'No part in manifest', manifest: `${manifestDetails.partsInPackingList ?? 0} Part(s)` },
+        part_not_complete: { label: 'Part not complete', manifest: `${manifestDetails.partsInPackingList ?? 0} Part(s)` }
+      };
+
+      for (const r of holdReasons) {
+        const corr = String(correctedValues[r] || '').trim();
+        const meta = reasonMeta[r] || { label: r, manifest: '—' };
+        reasonSummaryParts.push(`Hold – ${meta.label} (Manifest: ${meta.manifest} -> Physical: ${corr || 'N/A'})`);
+
+        if (r === 'wrong_issn') {
+          checklist.id_year_isbn_issn = 'fail';
+          if (corr) effIssn = corr;
+        } else if (r === 'wrong_year') {
+          checklist.id_year_isbn_issn = 'fail';
+          if (corr) effYear = corr;
+        } else if (r === 'wrong_volume') {
+          checklist.id_volume_issue = 'fail';
+          if (corr) effVol = corr;
+        } else if (r === 'wrong_issue') {
+          checklist.id_volume_issue = 'fail';
+          if (corr) effIssue = corr;
+        } else if (r === 'wrong_publisher') {
+          checklist.auth_publisher_checked = 'fail';
+          if (corr) effPub = corr;
+        } else if (r === 'no_part_in_manifest') {
+          checklist.cond_covers_edition_parts = 'fail';
+          if (corr) effPart = corr;
+        } else if (r === 'part_not_complete') {
+          checklist.cond_covers_edition_parts = 'fail';
+          if (corr) effPart = corr;
+        }
+      }
+
+      if (holdReasons.includes('no_part_in_manifest')) {
+        finalDisposition = 'Incomplete Part Set – No part number listed in the packing list but with part number in the physical copy';
+      } else if (holdReasons.includes('part_not_complete')) {
+        finalDisposition = 'Damaged / Incomplete / Unscannable';
+      } else {
+        finalDisposition = 'On Hold — For Review';
+      }
+
+      phRemarks = reasonSummaryParts.join('; ') + (additionalRemarks ? ` | Remarks: ${additionalRemarks}` : '');
+    }
+
+    // Resolve S3 folder URI if already configured/known
+    const isMustang = client.toLowerCase() === 'mustang';
+    const bucket = isMustang ? 'innoscanmussgp1-s3' : 'innoscanjagjx1-s3';
+    const prefix = isMustang ? 'innoscanmussgp1/JournalVerificationImages/' : `Phase-09/${lotNumber || 'Lot-160J'}/`;
+    const existingMeta = readIsbnMetadata(sanitizeIsbn(isbn));
+    const imageVerificationPath = existingMeta?.s3Upload?.s3FolderUri || `s3://${bucket}/${prefix}${sanitizeIsbn(isbn)}/`;
+
+    const saved = upsertInspection({
+      isbn,
+      baseIsbn: getBaseIsbn(isbn),
+      lotNumber,
+      boxNumber,
+      part: effPart,
+      client,
+      printIssn: effIssn,
+      journalName: String(manifestDetails.title || '').trim(),
+      publisher: effPub,
+      pubYear: effYear,
+      volume: effVol,
+      issue: effIssue,
+      manifestIssue: String(manifestDetails.issue || '').trim(),
+      imageVerificationPath,
+      s3PhotoPaths: {},
+      checklist,
+      finalDisposition,
+      phRemarks,
+      inspectorName: String(body.inspectorName || config.watermarkStation || 'Inventory Operator'),
+      station: config.watermarkStation || os.hostname() || 'Station-01',
+      source: 'SCAN_VERIFY_MODAL'
+    });
+
+    // Debounced background report regeneration so scan / capture flow remains 0ms-lag instant
+    scheduleAutoGenerateArunReport(
+      lotNumber || 'Lot-160J',
+      client,
+      status === 'hold' ? 'scan_modal_hold' : 'scan_modal_verified_ok'
+    );
+
+    res.json({
+      success: true,
+      inspection: saved
+    });
+  } catch (err) {
+    console.error('[Verify Physical Error]', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 6. Delete an inspection record
+app.delete('/api/inspections/:id', (req, res) => {
+  try {
+    const deleted = deleteInspection(req.params.id);
+    res.json({ success: deleted });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 7. Audit Log for compliance tracking
+app.get('/api/inspections/audit', (req, res) => {
+  try {
+    const logs = getAuditLogs(req.query.isbn || '', parseInt(req.query.limit, 10) || 100);
+    res.json({ logs });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 8. Arun's Pre-Processing Inventory Report Status & Manual Trigger
+app.get('/api/inspections/report/status', (req, res) => {
+  try {
+    const lotNumber = req.query.lotNumber || '';
+    const reports = getLatestGeneratedReports(lotNumber);
+    res.json({ reports, latest: reports[0] || null, dbInfo: getDbInfo() });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/inspections/report/generate', async (req, res) => {
+  try {
+    const lotNumber = req.body?.lotNumber || 'Lot-160J';
+    const client = req.body?.client || config.activeClient || 'Jaguar';
+    const report = await autoGenerateArunInventoryReport(lotNumber, client, 'manual_generate');
+    res.json({ success: true, report });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 9. Download Arun's Pre-Processing Inventory & Inspection Report (.xlsx or .csv)
+app.get('/api/inspections/report/download', async (req, res) => {
+  try {
+    const lotNumber = String(req.query.lotNumber || 'Lot-160J').trim();
+    const client = String(req.query.client || config.activeClient || 'Jaguar').trim();
+    const scope = String(req.query.scope || 'full').toLowerCase();
+    const format = String(req.query.format || 'xlsx').toLowerCase();
+
+    const qcResult = await generateJaguarQcExport({
+      targetLot: lotNumber,
+      scope,
+      client
+    });
+
+    // Also persist the latest generated report copy on disk and log it
+    const safeLot = lotNumber.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const reportsDir = getDbInfo().reportsDir;
+    fs.ensureDirSync(reportsDir);
+    const xlsxBuffer = XLSX.write(qcResult.wb, { type: 'buffer', bookType: 'xlsx' });
+    const savedFilename = `${safeLot}_Arun_PreProcessing_Inventory_Report.xlsx`;
+    const savedFilePath = path.join(reportsDir, savedFilename);
+    await fs.writeFile(savedFilePath, xlsxBuffer);
+
+    recordGeneratedReport({
+      lotNumber,
+      client,
+      filename: savedFilename,
+      filePath: savedFilePath,
+      totalBooks: qcResult.totalCount,
+      inspectedCount: qcResult.inspectedCount,
+      okForScanningCount: qcResult.okCount,
+      heldRejectedCount: qcResult.heldRejectedCount,
+      pendingCount: qcResult.pendingCount,
+      triggerReason: 'download_export'
+    });
+
+    if (format === 'csv') {
+      const formatCsvField = (val) => {
+        if (val === null || val === undefined) return '';
+        const s = String(val);
+        if (s.includes(',') || s.includes('"') || s.includes('\n') || s.includes('\r')) {
+          return `"${s.replace(/"/g, '""')}"`;
+        }
+        return s;
+      };
+      const csvContent = '\uFEFF' + qcResult.rows.map(r => r.map(formatCsvField).join(',')).join('\r\n');
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${safeLot}_Arun_Inventory_Inspection_Report.csv"`);
+      return res.status(200).send(csvContent);
+    }
+
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${savedFilename}"`);
+    return res.status(200).send(xlsxBuffer);
+  } catch (err) {
+    console.error('[Arun Report Download Error]', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Serve frontend in production
 const FRONTEND_DIST = path.resolve(__dirname, '../frontend/dist');
 if (fs.existsSync(FRONTEND_DIST)) {
@@ -8184,20 +9743,24 @@ setTimeout(async () => {
   await migrateAllLegacyMetadata();
 
   if (config.peerSyncEnabled) {
-    console.log('[System Daemon] Syncing all photos and box shots from peer PC...');
+    console.log(`[System Daemon] Syncing box shots from Box Station peer PCs (mode=${config.peerSyncMode || 'box_only'})...`);
     await syncAllBoxShotsFromPeer();
-    await syncAllJournalsFromPeer();
+    if (config.peerSyncMode === 'full_mirror') {
+      await syncAllJournalsFromPeer();
+    }
   }
 
   console.log('[System Daemon] Scanning for unuploaded journals on disk to automatically upload to S3...');
   await scanAllPendingJournalsForS3();
 }, 3000);
 
-// Fast background peer photo & box sync every 6 seconds (protected by mutexes & circuit breaker)
+// Fast background peer box sync every 6 seconds (Box A & Box B from PC 1 & PC 2; full journal mirror only if enabled)
 setInterval(() => {
   if (!config.peerSyncEnabled) return;
   syncAllBoxShotsFromPeer().catch(() => {});
-  syncAllJournalsFromPeer().catch(() => {});
+  if (config.peerSyncMode === 'full_mirror') {
+    syncAllJournalsFromPeer().catch(() => {});
+  }
 }, 6000);
 
 // Background S3 scan every 60 seconds (protected by isScanningS3 mutex & event-loop yielding)

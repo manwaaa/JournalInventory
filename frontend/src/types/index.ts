@@ -13,6 +13,21 @@ export type ViewMode = 'CAPTURE' | 'SEARCH_VIEW' | 'S3_EXPLORER';
 
 export type StationRole = 'box_level' | 'book_level' | 'all_in_one' | 'box_spine';
 
+export type PeerSyncMode = 'box_only' | 'full_mirror';
+
+export interface PeerNodeInfo {
+  address: string;
+  ip: string;
+  port: number;
+  hostname?: string;
+  stationName: string;
+  stationRole: StationRole | '';
+  reachable: boolean;
+  isManual: boolean;
+  isBoxSource: boolean;
+  lastSeen: number;
+}
+
 /** Shot numbers captured by the 'box_spine' station role */
 export const BOX_SPINE_SHOTS = [1, 2, 4] as const;
 
@@ -53,6 +68,7 @@ export interface ShotInfo {
   previewDataUrl?: string;
   blurScore?: number;
   inheritedFromBox?: boolean;
+  inheritedFromStation?: string;
 }
 
 export interface JournalMetadata {
@@ -148,6 +164,8 @@ export interface ManifestItem {
   publicationYear?: string;
   volume?: string;
   issues?: string;
+  parts?: string | number;
+  order?: string;
   isProcessable: boolean;
   reason?: string;
   notes?: string;
@@ -328,9 +346,12 @@ export interface SystemConfig {
   cameraAdjustments?: CameraImageAdjustments;
   watermarkEnabled?: boolean;
   watermarkStation?: string;
+  stationName?: string;
   blurCheckEnabled?: boolean;
   peerSyncEnabled?: boolean;
+  peerSyncMode?: PeerSyncMode;
   peerIp?: string;
+  peerIps?: string[];
   peerPort?: number;
   stationRole?: StationRole;
   enforceManifest?: boolean;
@@ -521,4 +542,200 @@ export interface NavbarProps {
   isS3ManualSyncing?: boolean;
   s3SyncFeedback?: string | null;
   onTriggerS3Sync?: (force?: boolean) => Promise<void>;
+}
+
+// =============================================================
+// Book Physical Inspection Guidelines & Checklist Types
+// =============================================================
+
+export type ChecklistStatus = 'pass' | 'fail' | null;
+
+export type ChecklistItemKey =
+  | 'id_title_matches'
+  | 'id_volume_issue'
+  | 'id_year_isbn_issn'
+  | 'auth_publisher_checked'
+  | 'auth_no_unauthorized'
+  | 'auth_verified_refs'
+  | 'dup_records_checked'
+  | 'dup_not_already_sourced'
+  | 'cond_complete_pages'
+  | 'cond_covers_edition_parts'
+  | 'cond_no_page_defects'
+  | 'cond_no_contamination';
+
+export type BookInspectionChecklist = Record<ChecklistItemKey, ChecklistStatus>;
+
+export const EMPTY_INSPECTION_CHECKLIST: BookInspectionChecklist = {
+  id_title_matches: null,
+  id_volume_issue: null,
+  id_year_isbn_issn: null,
+  auth_publisher_checked: null,
+  auth_no_unauthorized: null,
+  auth_verified_refs: null,
+  dup_records_checked: null,
+  dup_not_already_sourced: null,
+  cond_complete_pages: null,
+  cond_covers_edition_parts: null,
+  cond_no_page_defects: null,
+  cond_no_contamination: null
+};
+
+export interface ChecklistSectionDef {
+  id: string;
+  title: string;
+  items: { key: ChecklistItemKey; label: string; criticalHint?: string }[];
+}
+
+export const INSPECTION_CHECKLIST_SECTIONS: ChecklistSectionDef[] = [
+  {
+    id: 'identification',
+    title: 'Identification and Approval',
+    items: [
+      { key: 'id_title_matches', label: 'Journal title matches the physical copy and approved title list / ILMS.' },
+      { key: 'id_volume_issue', label: 'Volume and issue number are verified.', criticalHint: 'Follow issue number in the manifest (e.g., Issue 1-2) even if not found on the cover page.' },
+      { key: 'id_year_isbn_issn', label: 'Publication year and ISBN/ISSN are checked where applicable.' }
+    ]
+  },
+  {
+    id: 'authenticity',
+    title: 'Authenticity and Provenance',
+    items: [
+      { key: 'auth_publisher_checked', label: 'Publisher and publication details have been checked.' },
+      { key: 'auth_no_unauthorized', label: 'No apparent signs of unauthorized reproduction or altered details.' },
+      { key: 'auth_verified_refs', label: 'Authenticity and provenance can be verified using available references.' }
+    ]
+  },
+  {
+    id: 'duplicate',
+    title: 'Duplicate Check',
+    items: [
+      { key: 'dup_records_checked', label: 'Inventory and sourcing records have been checked.' },
+      { key: 'dup_not_already_sourced', label: 'The same title, volume, and issue have not already been sourced.' }
+    ]
+  },
+  {
+    id: 'condition',
+    title: 'Completeness and Physical Condition',
+    items: [
+      { key: 'cond_complete_pages', label: 'Complete pages' },
+      { key: 'cond_covers_edition_parts', label: 'Covers, Edition Notice, and required parts are present.', criticalHint: 'Do NOT release journals missing an Edition Notice for scanning.' },
+      { key: 'cond_no_page_defects', label: 'No missing, torn, stuck, folded, or illegible pages affecting completeness or scan quality.' },
+      { key: 'cond_no_contamination', label: 'No water damage, mold, or other contamination concerns.' }
+    ]
+  }
+];
+
+export const FINAL_DISPOSITION_OPTIONS = [
+  'OK for Scanning',
+  'Counterfeit / Authenticity or Provenance Unverified',
+  'Duplicate',
+  'Damaged / Incomplete / Unscannable',
+  'Incorrect / Not an Approved Title',
+  'On Hold — For Review',
+  'Incomplete Part Set – No part number listed in the packing list but with part number in the physical copy',
+  'Excess – Physical copy received but not listed in the packing list and ILMS.',
+  'Others – Physical copy received but not found in ILMS.'
+] as const;
+
+export type FinalDispositionOption = (typeof FINAL_DISPOSITION_OPTIONS)[number];
+
+export interface S3PhotoPathsMap {
+  frontCover: string[];
+  backCover: string[];
+  titlePage: string[];
+  spine: string[];
+  editionNotice: string[];
+  boxA: string[];
+  boxB: string[];
+  all: string[];
+}
+
+export interface BookInspectionRecord {
+  id: number;
+  isbn: string;
+  baseIsbn: string;
+  lotNumber: string;
+  boxNumber: string;
+  part: string;
+  client: string;
+  printIssn: string;
+  journalName: string;
+  publisher: string;
+  pubYear: string;
+  volume: string;
+  issue: string;
+  manifestIssue: string;
+  imageVerificationPath: string;
+  s3PhotoPaths: S3PhotoPathsMap;
+  checklist: BookInspectionChecklist;
+  checklistPassCount: number;
+  checklistFailCount: number;
+  finalDisposition: string;
+  releaseForScanning: boolean;
+  phRemarks: string;
+  inspectorName: string;
+  station: string;
+  source: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface InspectionPhotoItem {
+  filename: string;
+  key: string;
+  size: number;
+  shotType: string;
+  part: number | null;
+  s3Uri: string;
+  previewUrl: string;
+}
+
+export interface InspectionQueueItem {
+  sNo: number;
+  isbn: string;
+  lotNumber: string;
+  boxNumber: string;
+  part: string;
+  partsCount: number;
+  client: string;
+  printIssn: string;
+  journalName: string;
+  publisher: string;
+  pubYear: string;
+  volume: string;
+  issue: string;
+  manifestIssue: string;
+  imageVerificationPath: string;
+  s3PhotoPaths: S3PhotoPathsMap;
+  photos: InspectionPhotoItem[];
+  shots: {
+    frontCover: boolean;
+    backCover: boolean;
+    titlePage: boolean;
+    spine: boolean;
+    editionNotice: boolean;
+    boxA: boolean;
+    boxB: boolean;
+    allComplete: boolean;
+  };
+  hasS3Images: boolean;
+  inManifest: boolean;
+  captureDate: string;
+  inspection: BookInspectionRecord | null;
+}
+
+export interface GeneratedReportMeta {
+  id: number;
+  lotNumber: string;
+  client: string;
+  filename: string;
+  filePath: string;
+  totalBooks: number;
+  inspectedCount: number;
+  okForScanningCount: number;
+  heldRejectedCount: number;
+  pendingCount: number;
+  triggerReason: string;
+  generatedAt: string;
 }

@@ -17,6 +17,7 @@ interface StepProgressBarProps {
   shotsCount: number;
   stationRole?: StationRole;
   boxShotsInherited?: boolean;
+  inheritedFromStation?: string;
   shots?: Record<number, any>;
 }
 
@@ -26,6 +27,7 @@ export const StepProgressBar: React.FC<StepProgressBarProps> = ({
   shotsCount,
   stationRole = 'book_level',
   boxShotsInherited = false,
+  inheritedFromStation,
   shots
 }) => {
   const steps = [
@@ -33,49 +35,49 @@ export const StepProgressBar: React.FC<StepProgressBarProps> = ({
       id: 'CAPTURE_SHOT_1',
       shotNumber: 1,
       label: '1. Box A',
-      sublabel: '📦 PC 1 Box',
+      sublabel: '📦 Box Station',
       icon: Package
     },
     {
       id: 'CAPTURE_SHOT_2',
       shotNumber: 2,
       label: '2. Box B',
-      sublabel: '📦 PC 1 Box',
+      sublabel: '📦 Box Station',
       icon: Layers
     },
     {
       id: 'CAPTURE_SHOT_3',
       shotNumber: 3,
       label: '3. Front Cover',
-      sublabel: '📖 PC 2 Book',
+      sublabel: '📖 Book Station',
       icon: BookOpen
     },
     {
       id: 'CAPTURE_SHOT_4',
       shotNumber: 4,
       label: '4. Spine',
-      sublabel: '📖 PC 2 Book',
+      sublabel: '📖 Book Station',
       icon: Bookmark
     },
     {
       id: 'CAPTURE_SHOT_5',
       shotNumber: 5,
       label: '5. Title Page',
-      sublabel: '📖 PC 2 Book',
+      sublabel: '📖 Book Station',
       icon: FileText
     },
     {
       id: 'CAPTURE_SHOT_6',
       shotNumber: 6,
       label: '6. Edition Notice',
-      sublabel: '📖 PC 2 Book',
+      sublabel: '📖 Book Station',
       icon: Scroll
     },
     {
       id: 'CAPTURE_SHOT_7',
       shotNumber: 7,
       label: '7. Back Cover',
-      sublabel: '📖 PC 2 Book',
+      sublabel: '📖 Book Station',
       icon: BookCheck
     }
   ];
@@ -183,7 +185,7 @@ export const StepProgressBar: React.FC<StepProgressBarProps> = ({
                   {isRetaking 
                     ? '🔄 Retaking Photo' 
                     : step.shotNumber <= 2 && boxShotsInherited && status === 'completed'
-                      ? '✓ Inherited (PC 1)'
+                      ? `✓ Inherited (${shots?.[step.shotNumber]?.inheritedFromStation || inheritedFromStation || 'Box PC'})`
                       : stationRole === 'box_spine'
                         ? step.shotNumber <= 2 ? '📦 Box Level' : '🔖 Book Spine'
                         : stationRole === 'all_in_one'

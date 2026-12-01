@@ -28,6 +28,11 @@ import { MobilePairingModal } from './components/MobilePairingModal';
 import { ManifestImportModal } from './components/ManifestImportModal';
 import { SearchViewCatalog } from './components/SearchViewCatalog';
 import { S3CloudExplorer } from './components/S3CloudExplorer';
+import {
+  VerifyJournalDetailsModal,
+  VerifyJournalModalData,
+  VerifyJournalHoldResult
+} from './components/VerifyJournalDetailsModal';
 
 import { useCamera } from './hooks/useCamera';
 import { useBarcodeScanner } from './hooks/useBarcodeScanner';
@@ -68,18 +73,33 @@ type UndoHistoryAction = {
 
 export function App() {
   const [viewMode, setViewMode] = useState<ViewMode>('CAPTURE');
+  const [verifyDetailsModal, setVerifyDetailsModal] = useState<VerifyJournalModalData | null>(null);
+  const [isSavingVerifyModal, setIsSavingVerifyModal] = useState<boolean>(false);
 
-  // Station Role: 'box_level' (PC 1: Shots 1-2) | 'book_level' (PC 2: Shots 3-7) | 'all_in_one' (Full: Shots 1-7) | 'box_spine' (1, 2, 4)
+  // Station Role: 'box_level' (PC 1 & PC 2: Box A & Box B) | 'book_level' (PC 3-7: Shots 3-7) | 'all_in_one' (Full: Shots 1-7) | 'box_spine' (1, 2, 4)
   const [stationRole, setStationRoleState] = useState<StationRole>(() => {
     const saved = localStorage.getItem('verification_station_role') as StationRole;
     if (saved === 'box_level' || saved === 'book_level' || saved === 'all_in_one' || saved === 'box_spine') return saved;
     return 'box_level';
   });
 
+  const syncStationRoleToBackend = (role: StationRole) => {
+    fetch('/api/sync/set-station', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stationRole: role })
+    }).catch(() => {});
+  };
+
   const setStationRole = (role: StationRole) => {
     localStorage.setItem('verification_station_role', role);
     setStationRoleState(role);
+    syncStationRoleToBackend(role);
   };
+
+  useEffect(() => {
+    syncStationRoleToBackend(stationRole);
+  }, []);
 
   const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null);
   const [systemConfig, setSystemConfig] = useState<SystemConfig | null>(null);
@@ -436,7 +456,8 @@ export function App() {
                   type: 'Box A',
                   scope: 'box_level',
                   previewDataUrl: `${msg.boxShots.boxShotUrl}?t=${Date.now()}`,
-                  inheritedFromBox: true
+                  inheritedFromBox: true,
+                  inheritedFromStation: msg.boxShots.boxMeta?.shots?.[1]?.sourceStation || msg.boxShots.boxMeta?.sourceStation || 'Box PC'
                 };
               } else if (!msg.boxShots.hasBoxShot && next[1]?.inheritedFromBox) {
                 next[1] = null;
@@ -448,7 +469,8 @@ export function App() {
                   type: 'Box B',
                   scope: 'box_level',
                   previewDataUrl: `${msg.boxShots.unboxShotUrl}?t=${Date.now()}`,
-                  inheritedFromBox: true
+                  inheritedFromBox: true,
+                  inheritedFromStation: msg.boxShots.boxMeta?.shots?.[2]?.sourceStation || msg.boxShots.boxMeta?.sourceStation || 'Box PC'
                 };
               } else if (!msg.boxShots.hasUnboxShot && next[2]?.inheritedFromBox) {
                 next[2] = null;
@@ -523,7 +545,8 @@ export function App() {
     targetIdentifier?: string,
     partNumber?: number,
     forceNewPart?: boolean,
-    totalPartsCount?: number
+    totalPartsCount?: number,
+    skipVerifyModal: boolean = false
   ) => {
     if (!code || !code.trim()) return;
     lastBarcodeScanTimeRef.current = Date.now();
@@ -609,6 +632,56 @@ export function App() {
       });
       playAudioCue('error');
       isProcessingIsbnRef.current = false;
+      return;
+    }
+
+    // Show "Verify Journal Physical Details" Modal on fresh barcode scan or manual ISBN encode
+    const isFreshScanOrEncode = !skipVerifyModal && !forceNewCopy && !targetIdentifier && partNumber === undefined && !forceNewPart;
+    if (isFreshScanOrEncode) {
+      const m = validation.manifestMatch;
+      const parsedParts = m?.parts !== undefined && m?.parts !== null && String(m.parts).trim() !== ''
+        ? (parseInt(String(m.parts), 10) || 0)
+        : 0;
+
+      const modalPayload: VerifyJournalModalData = {
+        isbn: clean,
+        lotNumber: matchedLot || lotNumber || activeBoxSummary?.lotNumber || '',
+        boxNumber: matchedBox || boxNumber || activeBoxSummary?.boxNumber || '',
+        title: m?.title || '',
+        publisher: m?.publisher || '',
+        order: m?.order || '',
+        printIssn: m?.printIssn || '',
+        publicationYear: m?.publicationYear || '',
+        volume: m?.volume || '',
+        issue: m?.issues || '',
+        partsInPackingList: parsedParts,
+        client: activeClient
+      };
+
+      setVerifyDetailsModal(modalPayload);
+      isProcessingIsbnRef.current = false;
+
+      // If manifest didn't have title/publisher, attempt fast background lookup to enrich modal
+      if (!m?.title || !m?.publisher) {
+        fetch(`/api/lookup/isbn/${encodeURIComponent(clean)}`)
+          .then(r => r.ok ? r.json() : null)
+          .then(lookup => {
+            if (!lookup) return;
+            setVerifyDetailsModal(prev => {
+              if (!prev || prev.isbn !== clean) return prev;
+              return {
+                ...prev,
+                title: prev.title || lookup.title || '',
+                publisher: prev.publisher || lookup.publisher || '',
+                publicationYear: prev.publicationYear || lookup.publishYear || '',
+                printIssn: prev.printIssn || lookup.printIssn || '',
+                volume: prev.volume || lookup.volume || '',
+                issue: prev.issue || lookup.issues || ''
+              };
+            });
+          })
+          .catch(() => {});
+      }
       return;
     }
 
@@ -724,7 +797,8 @@ export function App() {
             scope: SHOT_DEFINITIONS[s - 1]?.scope,
             previewDataUrl: previewUrl,
             blurScore: data.metadata?.shots?.[s]?.blurScore,
-            inheritedFromBox: data.metadata?.shots?.[s]?.inheritedFromBox || s <= 2
+            inheritedFromBox: data.metadata?.shots?.[s]?.inheritedFromBox || s <= 2,
+            inheritedFromStation: data.metadata?.shots?.[s]?.inheritedFromStation || (s <= 2 ? (data.boxShots?.boxMeta?.shots?.[s]?.sourceStation || data.boxShots?.boxMeta?.sourceStation) : undefined)
           };
         }
       }
@@ -738,7 +812,8 @@ export function App() {
             type: 'Box A',
             scope: 'box_level',
             previewDataUrl: data.boxShots.boxShotUrl,
-            inheritedFromBox: true
+            inheritedFromBox: true,
+            inheritedFromStation: data.boxShots.boxMeta?.shots?.[1]?.sourceStation || data.boxShots.boxMeta?.sourceStation || 'Box PC'
           };
         }
         if (!newShots[2] && data.boxShots.hasUnboxShot && data.boxShots.unboxShotUrl) {
@@ -748,7 +823,8 @@ export function App() {
             type: 'Box B',
             scope: 'box_level',
             previewDataUrl: data.boxShots.unboxShotUrl,
-            inheritedFromBox: true
+            inheritedFromBox: true,
+            inheritedFromStation: data.boxShots.boxMeta?.shots?.[2]?.sourceStation || data.boxShots.boxMeta?.sourceStation || 'Box PC'
           };
         }
       }
@@ -878,12 +954,79 @@ export function App() {
     }
   };
 
+  // Confirm "ALL DETAILS MATCH — OK FOR SCANNING" from Verify Journal Physical Details modal
+  const handleVerifyModalConfirmMatch = async () => {
+    if (!verifyDetailsModal) return;
+    const target = verifyDetailsModal;
+    setVerifyDetailsModal(null);
+
+    // Persist OK verification to SQLite DB & auto-update Arun's Inventory Report in background
+    fetch('/api/verify-physical', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        isbn: target.isbn,
+        status: 'ok',
+        client: target.client || activeClient,
+        lotNumber: target.lotNumber,
+        boxNumber: target.boxNumber,
+        manifestDetails: target
+      })
+    }).catch((err) => console.warn('[Verify Physical OK Save Warning]', err));
+
+    await handleProcessIsbn(target.isbn, false, undefined, undefined, false, undefined, true);
+  };
+
+  // Save Discrepancy / Hold + Corrected Physical Details from Verify modal
+  const handleVerifyModalSaveHold = async (result: VerifyJournalHoldResult) => {
+    if (!verifyDetailsModal) return;
+    const target = verifyDetailsModal;
+    setIsSavingVerifyModal(true);
+    try {
+      const res = await fetch('/api/verify-physical', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          isbn: target.isbn,
+          status: 'hold',
+          client: target.client || activeClient,
+          lotNumber: target.lotNumber,
+          boxNumber: target.boxNumber,
+          manifestDetails: target,
+          holdReasons: result.holdReasons,
+          correctedValues: result.correctedValues,
+          additionalRemarks: result.additionalRemarks
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to save Hold discrepancy');
+      }
+
+      setVerifyDetailsModal(null);
+      setIsbnInput('');
+      playAudioCue('error');
+      setToastAlert({
+        message: `⚠️ Book ${target.isbn} placed on HOLD (${result.holdReasons.length} ${result.holdReasons.length === 1 ? 'reason' : 'reasons'}) & saved to database. Inventory report auto-updated.`,
+        type: 'warning'
+      });
+      setTimeout(() => isbnInputRef.current?.focus(), 60);
+    } catch (err: any) {
+      setToastAlert({
+        message: err.message || 'Failed to save corrected physical details',
+        type: 'error'
+      });
+    } finally {
+      setIsSavingVerifyModal(false);
+    }
+  };
+
   // Hardware scanner listener - active at all times for seamless 1-scan workflow
   useBarcodeScanner({
     onScan: (scannedCode) => {
       handleProcessIsbn(scannedCode);
     },
-    enabled: !settingsModalOpen && !mobilePairingOpen && !manifestModalOpen && !duplicateModal
+    enabled: !settingsModalOpen && !mobilePairingOpen && !manifestModalOpen && !duplicateModal && !verifyDetailsModal
   });
 
   // Save shot payload helper (1 to 7)
@@ -1579,10 +1722,12 @@ export function App() {
             <div className={`p-4 rounded-2xl shadow-2xl flex items-start space-x-3 border transition-all duration-300 ${
               toastAlert.type === 'error'
                 ? 'bg-rose-600 text-white border-rose-400/60 shadow-rose-950/40 ring-1 ring-rose-400/40'
+                : toastAlert.type === 'warning'
+                ? 'bg-amber-600 text-white border-amber-400/60 shadow-amber-950/40 ring-1 ring-amber-400/40'
                 : 'bg-emerald-600 text-white border-emerald-400/60 shadow-emerald-950/40 ring-1 ring-emerald-400/40'
             }`}>
               <div className="p-1.5 rounded-xl bg-white/20 shrink-0 mt-0.5 shadow-inner">
-                {toastAlert.type === 'error' ? (
+                {toastAlert.type === 'error' || toastAlert.type === 'warning' ? (
                   <AlertTriangle className="w-5 h-5 text-white" />
                 ) : (
                   <CheckCircle2 className="w-5 h-5 text-white" />
@@ -1671,26 +1816,32 @@ export function App() {
                               ? 'bg-violet-50 dark:bg-violet-950/60 text-violet-800 dark:text-violet-300 border-violet-300 dark:border-violet-800 ring-2 ring-violet-500/10'
                               : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800 ring-2 ring-emerald-500/10'
                       }`}>
-                        {stationRole === 'box_level' ? '📦 PC 1: Station 1 (Box Level)' : stationRole === 'book_level' ? '📖 PC 2: Station 2 (Book Level)' : stationRole === 'box_spine' ? '📦🔖 Station: Box + Spine (1, 2, 4)' : '⚡ Full Station (Box + Books)'}
+                        {stationRole === 'box_level'
+                          ? `📦 ${systemConfig?.stationName || 'Box Station'} (Box A & B: Shots 1-2)`
+                          : stationRole === 'book_level'
+                            ? `📖 ${systemConfig?.stationName || 'Book Station'} (Individual: Shots 3-7)`
+                            : stationRole === 'box_spine'
+                              ? '📦🔖 Station: Box + Spine (1, 2, 4)'
+                              : '⚡ Full Station (Box + Books)'}
                       </span>
                     </div>
                     <h3 className="text-base font-extrabold text-slate-900 dark:text-white transition-all duration-300">
                       {stationRole === 'box_level' 
-                        ? 'PC 1: Select or Scan Box to Photograph (Shot 1: Box A & Shot 2: Box B)' 
+                        ? 'Box Station (PC 1 & PC 2): Select or Scan Box to Photograph (Shot 1: Box A & Shot 2: Box B)' 
                         : stationRole === 'book_level'
-                          ? 'PC 2: Scan Individual Journal (Shots 3 to 7)'
+                          ? 'Book Station (PC 3–PC 7): Scan Individual Journal (Shots 3 to 7)'
                           : stationRole === 'box_spine'
                             ? 'Box + Spine Capture: Photograph Box A, Box B, and Spine only'
                             : 'Full Station: Complete Verification (Shots 1 to 7)'}
                     </h3>
                     <p className="text-xs text-slate-500 dark:text-slate-400 transition-all duration-300">
                       {stationRole === 'box_level'
-                        ? 'Photograph Box A and Box B once. All journals in this box will automatically inherit these photos on PC 2.'
+                        ? 'Photograph Box A and Box B once. All Book Stations (PC 3–PC 7) will automatically inherit these box photos over LAN.'
                         : stationRole === 'book_level'
-                          ? 'Box A & Box B photos from PC 1 are automatically attached. Proceed directly with Shots 3 to 7 for each journal.'
+                          ? 'Box A & Box B photos from PC 1 / PC 2 are automatically inherited. Capture Shots 3 to 7 and upload directly to S3.'
                           : stationRole === 'box_spine'
                             ? 'Quick verification sequence: Captures Shot 1 (Box A), Shot 2 (Box B), and Shot 4 (Spine). Shots 3, 5, 6, and 7 are skipped.'
-                            : 'Performs complete Box + Book verification (Shots 1 to 7). Running PC 1 and PC 2 simultaneously in this mode doubles total throughput!'}
+                            : 'Performs complete Box + Book verification (Shots 1 to 7) on a single workstation.'}
                     </p>
                   </div>
                 </div>
@@ -2030,6 +2181,7 @@ export function App() {
               shotsCount={totalCapturedShots}
               stationRole={stationRole}
               boxShotsInherited={Boolean(shots[1] && shots[2] && (stationRole === 'book_level' || metadata?.shots?.[1]?.inheritedFromBox))}
+              inheritedFromStation={shots[1]?.inheritedFromStation || shots[2]?.inheritedFromStation || metadata?.shots?.[1]?.inheritedFromStation || metadata?.shots?.[2]?.inheritedFromStation}
               shots={shots}
             />
 
@@ -2452,6 +2604,19 @@ export function App() {
         onConfigSaved={(newCfg) => {
           setSystemConfig(newCfg);
           applyConfigToCamera(newCfg);
+        }}
+      />
+
+      {/* Verify Journal Physical Details Modal (triggered after barcode scan / ISBN encode) */}
+      <VerifyJournalDetailsModal
+        isOpen={Boolean(verifyDetailsModal)}
+        data={verifyDetailsModal}
+        isSubmitting={isSavingVerifyModal}
+        onConfirmMatch={handleVerifyModalConfirmMatch}
+        onSaveHold={handleVerifyModalSaveHold}
+        onClose={() => {
+          setVerifyDetailsModal(null);
+          setTimeout(() => isbnInputRef.current?.focus(), 50);
         }}
       />
 

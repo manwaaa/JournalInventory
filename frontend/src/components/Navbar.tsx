@@ -16,7 +16,7 @@ import {
   RefreshCw,
   Cloud
 } from 'lucide-react';
-import { StationRole, SystemStatus, ViewMode } from '../types';
+import { PeerNodeInfo, PeerSyncMode, StationRole, SystemStatus, ViewMode } from '../types';
 
 interface NavbarProps {
   viewMode: ViewMode;
@@ -38,9 +38,16 @@ interface NavbarProps {
 
 interface PeerSyncState {
   peerSyncEnabled: boolean;
+  peerSyncMode?: PeerSyncMode;
+  stationName?: string;
+  stationRole?: StationRole;
   peerIp: string;
+  peerIps?: string[];
   peerPort: number;
   isReachable: boolean;
+  reachableCount?: number;
+  boxPeerCount?: number;
+  peers?: PeerNodeInfo[];
   discoveredPeers: string[];
   localIps: Array<{ interface: string; address: string }>;
 }
@@ -75,7 +82,6 @@ export const Navbar: React.FC<NavbarProps> = ({
       if (res.ok) {
         const data = await res.json();
         setPeerState(data);
-        if (data.peerIp && !customPeerIp) setCustomPeerIp(data.peerIp);
       }
     } catch (e) {}
   };
@@ -113,20 +119,54 @@ export const Navbar: React.FC<NavbarProps> = ({
     setIsSyncing(true);
     setSyncMessage(null);
     try {
-      const res = await fetch('/api/sync/set-peer', {
+      const res = await fetch('/api/sync/add-peer', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ peerIp: customPeerIp.trim() })
       });
       const data = await res.json();
-      if (data.reachable) {
-        setSyncMessage('Connected! 2-way sync active between both PCs.');
+      if (data.error) {
+        setSyncMessage(data.error);
+      } else if (data.reachable) {
+        setSyncMessage(`Added & connected to ${data.stationName || data.peerIp}!`);
+        setCustomPeerIp('');
       } else {
-        setSyncMessage('Saved IP! Looking for peer PC...');
+        setSyncMessage(`Saved ${data.peerIp}! Looking for PC on LAN...`);
+        setCustomPeerIp('');
       }
       fetchPeerStatus();
     } catch (e: any) {
       setSyncMessage(`Error: ${e.message}`);
+    } finally {
+      setIsSyncing(false);
+    }
+  };
+
+  const handleRemovePeer = async (address: string) => {
+    setSyncMessage(null);
+    try {
+      await fetch('/api/sync/remove-peer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ address })
+      });
+      setSyncMessage(`Removed ${address}.`);
+      fetchPeerStatus();
+    } catch (e: any) {
+      setSyncMessage(`Remove failed: ${e.message}`);
+    }
+  };
+
+  const handleSyncBoxes = async () => {
+    setIsSyncing(true);
+    setSyncMessage(null);
+    try {
+      const res = await fetch('/api/sync/pull-boxes', { method: 'POST' });
+      const data = await res.json();
+      setSyncMessage(`Pulled ${data.count || 0} new Box A/B shot(s) from Box Stations!`);
+      fetchPeerStatus();
+    } catch (e: any) {
+      setSyncMessage(`Box sync failed: ${e.message}`);
     } finally {
       setIsSyncing(false);
     }
@@ -138,7 +178,7 @@ export const Navbar: React.FC<NavbarProps> = ({
     try {
       const res = await fetch('/api/sync/pull-all', { method: 'POST' });
       const data = await res.json();
-      setSyncMessage(`Synced ${data.count || 0} pictures & box shots from peer PC!`);
+      setSyncMessage(`Synced ${data.boxCount || 0} box shot(s) & ${data.journalCount || 0} book photo(s)!`);
       fetchPeerStatus();
     } catch (e: any) {
       setSyncMessage(`Sync failed: ${e.message}`);
@@ -154,7 +194,7 @@ export const Navbar: React.FC<NavbarProps> = ({
       const res = await fetch('/api/sync/scan-peers', { method: 'POST' });
       const data = await res.json();
       if (data.count > 0) {
-        setSyncMessage(`Auto-connected to ${data.count} peer PC(s)!`);
+        setSyncMessage(`Auto-connected to ${data.count} LAN PC(s)!`);
       } else {
         setSyncMessage('No other PCs found on local network subnet.');
       }
@@ -190,10 +230,10 @@ export const Navbar: React.FC<NavbarProps> = ({
                     ? 'bg-gradient-to-r from-blue-600 to-blue-700 text-white shadow-md shadow-blue-500/25 scale-[1.02]'
                     : 'text-slate-600 dark:text-slate-300 hover:text-blue-700 dark:hover:text-white hover:bg-white/60 dark:hover:bg-slate-700/60'
                 }`}
-                title="PC 1: Box Level (Takes Shot 1 & 2 only, then proceeds immediately to next box)"
+                title="Box Station (PC 1 & PC 2): Captures Shot 1 (Box A) & Shot 2 (Box B) and broadcasts them to Book Stations (PC 3–PC 7)"
               >
                 <Package className={`w-3.5 h-3.5 ${stationRole === 'box_level' ? 'text-white animate-pulse' : 'text-blue-600 dark:text-blue-400'}`} />
-                <span>PC 1 (Box 1-2)</span>
+                <span>Box (1-2)</span>
               </button>
 
               <button
@@ -203,10 +243,10 @@ export const Navbar: React.FC<NavbarProps> = ({
                     ? 'bg-gradient-to-r from-indigo-600 to-indigo-700 text-white shadow-md shadow-indigo-500/25 scale-[1.02]'
                     : 'text-slate-600 dark:text-slate-300 hover:text-indigo-700 dark:hover:text-white hover:bg-white/60 dark:hover:bg-slate-700/60'
                 }`}
-                title="PC 2: Book Level (Loads Shots 1 & 2 from PC 1, captures Shots 3 to 7)"
+                title="Book Station (PC 3–PC 7): Inherits Box A & Box B from PC 1 & PC 2, captures Shots 3 to 7 individually"
               >
                 <BookOpen className={`w-3.5 h-3.5 ${stationRole === 'book_level' ? 'text-white animate-pulse' : 'text-indigo-600 dark:text-indigo-400'}`} />
-                <span>PC 2 (Book 3-7)</span>
+                <span>Book (3-7)</span>
               </button>
 
               <button
@@ -249,10 +289,10 @@ export const Navbar: React.FC<NavbarProps> = ({
                     ? 'bg-gradient-to-r from-blue-600 to-blue-700 text-white shadow-md shadow-blue-500/25 scale-[1.02]'
                     : 'text-slate-600 dark:text-slate-300 hover:text-blue-700 dark:hover:text-white hover:bg-white/60 dark:hover:bg-slate-700/60'
                 }`}
-                title="PC 1: Box Level (Takes Shot 1 & 2 only, then proceeds immediately to next box)"
+                title="Box Station (PC 1 & PC 2): Captures Shot 1 (Box A) & Shot 2 (Box B) and broadcasts them to Book Stations (PC 3–PC 7)"
               >
                 <Package className={`w-3.5 h-3.5 ${stationRole === 'box_level' ? 'text-white animate-pulse' : 'text-blue-600 dark:text-blue-400'}`} />
-                <span>PC 1 (Box 1-2)</span>
+                <span>Box (1-2)</span>
               </button>
 
               <button
@@ -262,10 +302,10 @@ export const Navbar: React.FC<NavbarProps> = ({
                     ? 'bg-gradient-to-r from-indigo-600 to-indigo-700 text-white shadow-md shadow-indigo-500/25 scale-[1.02]'
                     : 'text-slate-600 dark:text-slate-300 hover:text-indigo-700 dark:hover:text-white hover:bg-white/60 dark:hover:bg-slate-700/60'
                 }`}
-                title="PC 2: Book Level (Loads Shots 1 & 2 from PC 1, captures Shots 3 to 7)"
+                title="Book Station (PC 3–PC 7): Inherits Box A & Box B from PC 1 & PC 2, captures Shots 3 to 7 individually"
               >
                 <BookOpen className={`w-3.5 h-3.5 ${stationRole === 'book_level' ? 'text-white animate-pulse' : 'text-indigo-600 dark:text-indigo-400'}`} />
-                <span>PC 2 (Book 3-7)</span>
+                <span>Book (3-7)</span>
               </button>
 
               <button
@@ -385,7 +425,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             )}
           </button>
 
-          {/* PC 1 ↔ PC 2 LAN Peer Sync Status Pill */}
+          {/* Multi-PC LAN Peer Sync Status Pill (PC 1 & PC 2 Box → PC 3-7 Books) */}
           <div className="relative">
             <button
               type="button"
@@ -394,8 +434,8 @@ export const Navbar: React.FC<NavbarProps> = ({
                 !peerState?.peerSyncEnabled
                   ? 'PC LAN Sync is OFF (click to configure)'
                   : peerState?.isReachable
-                  ? `Connected to PC (${peerState.peerIp})`
-                  : 'Searching for peer PC...'
+                  ? `Connected to ${peerState.reachableCount || 1} LAN PC(s) (${peerState.boxPeerCount || 0} Box Station)`
+                  : 'Searching for LAN PCs (PC 1 & PC 2)...'
               }
               className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all border cursor-pointer ${
                 !peerState?.peerSyncEnabled
@@ -416,19 +456,24 @@ export const Navbar: React.FC<NavbarProps> = ({
               />
               <span className="hidden md:inline">
                 {!peerState?.peerSyncEnabled
-                  ? 'PC Sync: OFF'
+                  ? 'LAN Sync: OFF'
                   : peerState?.isReachable
-                  ? `PC Sync (${peerState.peerIp})`
-                  : 'PC Sync: Searching...'}
+                  ? `LAN: ${peerState.reachableCount || 1} PC${(peerState.reachableCount || 1) === 1 ? '' : 's'}`
+                  : 'LAN: Searching...'}
               </span>
             </button>
 
             {peerModalOpen && (
-              <div className="absolute right-0 top-full mt-2 w-80 bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 p-4 z-50 text-xs space-y-3">
+              <div className="absolute right-0 top-full mt-2 w-96 bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 p-4 z-50 text-xs space-y-3">
                 <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-800">
                   <div className="flex items-center space-x-2">
                     <Network className="w-4 h-4 text-brand-600 dark:text-blue-400" />
-                    <span className="font-extrabold text-slate-800 dark:text-white">PC-to-PC LAN Sync</span>
+                    <div>
+                      <span className="font-extrabold text-slate-800 dark:text-white block">Multi-PC LAN Box Sync</span>
+                      <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                        {peerState?.peerSyncMode === 'full_mirror' ? 'Mode: Full Mirror (Shots 1–7)' : 'Mode: Box A & B Only → Direct S3'}
+                      </span>
+                    </div>
                   </div>
                   <button onClick={() => setPeerModalOpen(false)} className="text-slate-400 hover:text-slate-600 dark:hover:text-white font-bold cursor-pointer">✕</button>
                 </div>
@@ -448,7 +493,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                     </div>
                     <div className="text-[10px] text-slate-500 dark:text-slate-400">
                       {peerState?.peerSyncEnabled
-                        ? 'Mirroring pictures across workstations'
+                        ? 'Box A & B from PC 1 & PC 2 inherit automatically'
                         : 'Sync paused (local workstation only)'}
                     </div>
                   </div>
@@ -472,28 +517,93 @@ export const Navbar: React.FC<NavbarProps> = ({
 
                 {peerState?.peerSyncEnabled ? (
                   <>
-                    <div className={`p-2.5 rounded-xl flex items-center space-x-2 ${
-                      peerState?.isReachable ? 'bg-emerald-50 text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300' : 'bg-amber-50 text-amber-800 dark:bg-amber-950/40 dark:text-amber-300'
-                    }`}>
-                      <div className={`w-2.5 h-2.5 rounded-full ${peerState?.isReachable ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500 animate-ping'}`} />
-                      <span className="font-bold">
-                        {peerState?.isReachable ? `Connected to ${peerState.peerIp}` : 'Looking for other PC on network...'}
+                    <div className="flex items-center justify-between px-2.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-700/60 text-[11px]">
+                      <div>
+                        <span className="text-slate-500 dark:text-slate-400">This PC: </span>
+                        <span className="font-bold text-slate-800 dark:text-slate-100">{peerState?.stationName || 'Station'}</span>
+                        <span className="ml-1.5 font-mono text-[10px] text-slate-500 dark:text-slate-400">({peerState?.localIps?.[0]?.address || '127.0.0.1'})</span>
+                      </div>
+                      <span className={`px-1.5 py-0.5 rounded-md text-[10px] font-bold ${
+                        stationRole === 'box_level'
+                          ? 'bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300'
+                          : 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-300'
+                      }`}>
+                        {stationRole === 'box_level' ? '📦 Box' : stationRole === 'book_level' ? '📖 Book' : '⚡ Full'}
                       </span>
                     </div>
 
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400 space-y-1">
-                      <div>This PC IP: <span className="font-mono font-bold text-slate-700 dark:text-slate-200">{peerState?.localIps?.[0]?.address || '127.0.0.1'}</span></div>
-                      <div>Captured pictures replicate across both PCs so all journals can be verified 100%.</div>
+                    {/* Connected / Configured Peers List */}
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[10px] font-bold text-slate-600 dark:text-slate-400 uppercase">
+                          Connected LAN Workstations ({peerState?.peers?.length || 0})
+                        </span>
+                        <span className="text-[10px] text-emerald-600 dark:text-emerald-400 font-bold">
+                          {peerState?.reachableCount || 0} Online
+                        </span>
+                      </div>
+
+                      {peerState?.peers && peerState.peers.length > 0 ? (
+                        <div className="max-h-40 overflow-y-auto space-y-1 pr-0.5">
+                          {peerState.peers.map((p) => (
+                            <div
+                              key={p.address}
+                              className={`flex items-center justify-between px-2.5 py-1.5 rounded-lg border text-[11px] ${
+                                p.reachable
+                                  ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200/80 dark:border-emerald-800/60'
+                                  : 'bg-amber-50/60 dark:bg-amber-950/20 border-amber-200/70 dark:border-amber-800/50'
+                              }`}
+                            >
+                              <div className="flex items-center space-x-2 min-w-0">
+                                <span className={`w-2 h-2 rounded-full shrink-0 ${p.reachable ? 'bg-emerald-500' : 'bg-amber-400'}`} />
+                                <div className="min-w-0">
+                                  <div className="font-bold text-slate-800 dark:text-slate-100 truncate">
+                                    {p.stationName || p.ip}
+                                  </div>
+                                  <div className="font-mono text-[10px] text-slate-500 dark:text-slate-400">{p.ip}</div>
+                                </div>
+                              </div>
+                              <div className="flex items-center space-x-1.5 shrink-0">
+                                <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold ${
+                                  p.stationRole === 'box_level'
+                                    ? 'bg-blue-100 text-blue-800 dark:bg-blue-900/60 dark:text-blue-200'
+                                    : p.stationRole === 'book_level'
+                                    ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-900/60 dark:text-indigo-200'
+                                    : 'bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200'
+                                }`}>
+                                  {p.stationRole === 'box_level' ? '📦 Box' : p.stationRole === 'book_level' ? '📖 Book' : p.isBoxSource ? '📦 Source' : 'LAN PC'}
+                                </span>
+                                {p.isManual && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRemovePeer(p.address)}
+                                    title={`Remove ${p.address}`}
+                                    className="text-slate-400 hover:text-red-500 font-bold px-1 cursor-pointer"
+                                  >
+                                    ×
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300 text-[11px] flex items-center space-x-2">
+                          <div className="w-2 h-2 rounded-full bg-amber-500 animate-ping shrink-0" />
+                          <span>Searching for PC 1 & PC 2 on local network...</span>
+                        </div>
+                      )}
                     </div>
 
                     <div className="space-y-1.5 pt-1">
-                      <label className="text-[10px] font-bold text-slate-600 dark:text-slate-400 uppercase">Other PC IP Address</label>
+                      <label className="text-[10px] font-bold text-slate-600 dark:text-slate-400 uppercase">Add Box PC IP (PC 1 / PC 2)</label>
                       <div className="flex space-x-1.5">
                         <input
                           type="text"
                           value={customPeerIp}
                           onChange={(e) => setCustomPeerIp(e.target.value)}
-                          placeholder="e.g. 192.168.1.50"
+                          onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); handleConnectPeer(); } }}
+                          placeholder="e.g. 192.168.1.101"
                           className="flex-1 px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg font-mono outline-none focus:ring-1 focus:ring-brand-500 text-slate-900 dark:text-white"
                         />
                         <button
@@ -501,7 +611,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                           disabled={isSyncing}
                           className="px-3 py-1.5 bg-brand-600 hover:bg-brand-700 text-white font-bold rounded-lg transition-all cursor-pointer disabled:opacity-50"
                         >
-                          Connect
+                          Add PC
                         </button>
                       </div>
                     </div>
@@ -512,20 +622,29 @@ export const Navbar: React.FC<NavbarProps> = ({
                       </div>
                     )}
 
-                    <div className="flex items-center space-x-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                    <div className="flex items-center space-x-1.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+                      <button
+                        onClick={handleSyncBoxes}
+                        disabled={isSyncing}
+                        className="flex-1 py-1.5 px-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold flex items-center justify-center space-x-1 transition-all cursor-pointer disabled:opacity-50"
+                        title="Pull Box A & Box B photos from PC 1 & PC 2"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${isSyncing ? 'animate-spin' : ''}`} />
+                        <span>Sync Boxes</span>
+                      </button>
                       <button
                         onClick={handleSyncAll}
                         disabled={isSyncing}
-                        className="flex-1 py-1.5 px-2.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg font-bold flex items-center justify-center space-x-1 transition-all cursor-pointer"
+                        className="py-1.5 px-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg font-bold transition-all cursor-pointer disabled:opacity-50"
+                        title="Manual full pull of all boxes & books from LAN PCs"
                       >
-                        <RefreshCw className={`w-3 h-3 ${isSyncing ? 'animate-spin' : ''}`} />
                         <span>Sync All</span>
                       </button>
                       <button
                         onClick={handleScanSubnet}
                         disabled={isScanning}
-                        className="py-1.5 px-2.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg font-bold transition-all cursor-pointer"
-                        title="Scan local WiFi/LAN for other PC"
+                        className="py-1.5 px-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg font-bold transition-all cursor-pointer disabled:opacity-50"
+                        title="Scan local WiFi/LAN for PC 1–PC 7"
                       >
                         <span>{isScanning ? 'Scanning...' : 'Scan LAN'}</span>
                       </button>
@@ -535,7 +654,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                   <div className="space-y-2">
                     <div className="p-3 rounded-xl bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 text-[11px] leading-relaxed border border-slate-200 dark:border-slate-700">
                       <div className="font-bold text-slate-700 dark:text-slate-200 mb-1">LAN Sync is Paused</div>
-                      Captured pictures are saved locally on this PC only. Toggle the switch <strong>ON</strong> whenever you want to automatically mirror captures with PC 2 and run 100% lot verification.
+                      Captured pictures are saved locally on this PC only. Toggle the switch <strong>ON</strong> so Book Stations (PC 3–PC 7) automatically inherit Box A &amp; Box B from PC 1 &amp; PC 2.
                     </div>
                     {syncMessage && (
                       <div className="p-2 rounded-lg bg-blue-50 dark:bg-blue-950/40 text-blue-800 dark:text-blue-300 text-[11px] font-medium">

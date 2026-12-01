@@ -23,9 +23,9 @@ Easily switch station roles directly from the top navigation bar:
 
 | Role | Shots Captured | Description |
 | :--- | :--- | :--- |
-| **📦 PC 1 (Box: 1-2)** | Shots 1 & 2 | Captures exterior box angles (`1_box_angle_a.jpg`, `2_box_angle_b.jpg`) and advances to the next box. Syncs proofs to PC 2 over LAN. |
-| **📖 PC 2 (Book: 3-7)** | Shots 3 to 7 | Inherits Shots 1 & 2 from PC 1. Captures individual book photos (Front Cover, Spine, Title Page, Edition Notice, Back Cover). |
-| **📚 Full (1-7)** | Shots 1 to 7 | Full all-in-one workstation capturing all 7 shots sequentially per journal. Run multiple full PCs in parallel for 2x speed. |
+| **📦 Box (1-2)** *(PC 1 & PC 2)* | Shots 1 & 2 | Captures exterior box angles (`_box a.jpg`, `_box b.jpg`) and broadcasts them in parallel over LAN to all Book Stations (PC 3–PC 7) and the peer Box Station. |
+| **📖 Book (3-7)** *(PC 3–PC 7)* | Shots 3 to 7 | Automatically inherits Box A & Box B from PC 1 or PC 2. Captures individual book photos (Front Cover, Spine, Title Page, Edition Notice, Back Cover) and uploads completed 7-shot folders directly to AWS S3. |
+| **📚 Full (1-7)** | Shots 1 to 7 | Full all-in-one workstation capturing all 7 shots sequentially per journal. |
 | **📦 Box + Spine (1, 2, 4)** | Shots 1, 2, & 4 | Streamlined express mode capturing only Box Angles A & B and the Book Spine. Automatically skips shots 3, 5, 6, and 7. |
 
 ---
@@ -70,18 +70,20 @@ This script will automatically:
 
 ---
 
-### 🌐 2-PC LAN Pipeline Setup
+### 🌐 Multi-PC LAN Pipeline Setup (7 Workstations: PC 1–2 Box → PC 3–7 Books)
 
-To split capture duties between two PCs:
-1. **On PC 1**: Run `start_system.bat`. Note down PC 1's local IP address (e.g. `192.168.1.50`).
-2. **On PC 2**: Open a web browser and navigate to:
-   ```
-   http://<PC1-IP-ADDRESS>:3001
-   ```
-3. In the top navigation bar:
-   - Select **`📦 PC 1 (Box: 1-2)`** on PC 1.
-   - Select **`📖 PC 2 (Book: 3-7)`** on PC 2.
-4. Both workstations will immediately share the same storage folder, manifest data, and live photos in real time!
+Run `start_system.bat` locally on **each of the 7 PCs** (all connected to the same LAN / Wi-Fi):
+
+1. **On PC 1 & PC 2 (Box Stations)**:
+   - Open **⚙️ Settings → Multi-PC LAN Peer Sync**, set **This PC Station Name** to `PC 1` and `PC 2`, and keep **LAN Sync Mode** on **`Box Shots Only (Recommended — 3 to 7 PCs)`**.
+   - Select **`📦 Box (1-2)`** in the top navigation bar.
+   - Import the manifest on PC 1 (it automatically replicates to all discovered LAN PCs).
+   - Capture Box A & Box B on PC 1 and PC 2 — box photos immediately broadcast in parallel to PC 3–PC 7 (and to the other Box PC).
+2. **On PC 3, PC 4, PC 5, PC 6, PC 7 (Book Stations)**:
+   - Open **⚙️ Settings → Multi-PC LAN Peer Sync**, set **This PC Station Name** (`PC 3` … `PC 7`), and keep **LAN Sync Mode** on **`Box Shots Only`**.
+   - PC 1 and PC 2 are auto-discovered over LAN (UDP port `3002`). If your router blocks UDP broadcasts, click the **LAN Sync** pill in the top bar (or open Settings) and add **both PC 1's IP and PC 2's IP** as Box Source PCs.
+   - Select **`📖 Book (3-7)`** in the top navigation bar.
+   - Scan any book ISBN: Box A & Box B are automatically inherited from whichever Box Station (`PC 1` or `PC 2`) shot that box, and once Shots 3–7 finish, that Book PC uploads the completed 7-shot folder directly to AWS S3.
 
 ---
 

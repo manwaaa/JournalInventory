@@ -90,6 +90,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [selectedBookCam, setSelectedBookCam] = useState<string>(bookCameraDeviceId);
   const [selectedAutoSwitch, setSelectedAutoSwitch] = useState<boolean>(autoSwitchCamera);
   const [selectedClient, setSelectedClient] = useState<string>('Mustang');
+  const [newPeerIpInput, setNewPeerIpInput] = useState<string>('');
 
   const [saving, setSaving] = useState(false);
   const [savedSuccess, setSavedSuccess] = useState(false);
@@ -180,11 +181,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         s3CustomEndpoint: config.s3CustomEndpoint || ''
       };
 
+      const pendingPeer = newPeerIpInput.trim();
+      const basePeerIps = Array.isArray(config.peerIps) ? [...config.peerIps] : [];
+      if (pendingPeer) {
+        const port = config.peerPort || 3001;
+        const pendingAddr = pendingPeer.includes(':') ? pendingPeer : `${pendingPeer}:${port}`;
+        if (!basePeerIps.includes(pendingAddr)) {
+          basePeerIps.push(pendingAddr);
+        }
+      }
+
       const res = await fetch('/api/system/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           ...config,
+          peerIps: basePeerIps,
+          peerIp: basePeerIps[0] ? basePeerIps[0].split(':')[0] : (config.peerIp || ''),
           activeClient: selectedClient,
           clientProfiles: finalProfiles,
           boxCameraDeviceId: selectedBoxCam,
@@ -374,7 +387,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div className="flex items-center justify-between pb-1 border-b border-sky-100">
               <div className="flex items-center space-x-2">
                 <Network className="w-4 h-4 text-sky-700" />
-                <span className="font-bold text-slate-800 text-xs">Multi-PC LAN Peer Sync (PC 1 ↔ PC 2)</span>
+                <span className="font-bold text-slate-800 text-xs">Multi-PC LAN Peer Sync (PC 1 &amp; PC 2 Box → PC 3–PC 7 Books)</span>
               </div>
               <label className="relative inline-flex items-center cursor-pointer">
                 <input
@@ -391,40 +404,140 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
 
             <p className="text-[11px] text-slate-600">
-              When enabled, <b>Shot 1 (Box A)</b> and <b>Shot 2 (Box B)</b> captured on PC 1 are automatically synced to PC 2 across your local network so PC 2 will not picture them!
+              When enabled, <b>Shot 1 (Box A)</b> and <b>Shot 2 (Box B)</b> captured on <b>PC 1 &amp; PC 2</b> are automatically shared with <b>PC 3–PC 7</b> over LAN so Book Stations inherit them and capture only Shots 3–7.
             </p>
 
             {config.peerSyncEnabled && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                    Other PC's IP Address (e.g. 192.168.1.50)
-                  </label>
-                  <input
-                    type="text"
-                    value={config.peerIp || ''}
-                    onChange={(e) => setConfig({ ...config, peerIp: e.target.value })}
-                    placeholder="e.g. 192.168.1.50"
-                    className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs outline-none font-mono focus:ring-2 focus:ring-brand-500"
-                  />
-                  <span className="text-[10px] text-slate-500 mt-0.5 block">
-                    If this is PC 2, enter the IP address of PC 1.
-                  </span>
+              <div className="space-y-3 pt-1">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      This PC Station Name
+                    </label>
+                    <input
+                      type="text"
+                      value={config.stationName || ''}
+                      onChange={(e) => setConfig({ ...config, stationName: e.target.value })}
+                      placeholder="e.g. PC 1, PC 2, PC 3..."
+                      className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs outline-none font-bold focus:ring-2 focus:ring-brand-500"
+                    />
+                    <span className="text-[10px] text-slate-500 mt-0.5 block">
+                      Shown on other PCs and on inherited Box A/B badges.
+                    </span>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      LAN Sync Mode
+                    </label>
+                    <select
+                      value={config.peerSyncMode || 'box_only'}
+                      onChange={(e) => setConfig({ ...config, peerSyncMode: e.target.value as 'box_only' | 'full_mirror' })}
+                      className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs outline-none focus:ring-2 focus:ring-brand-500 cursor-pointer"
+                    >
+                      <option value="box_only">Box Shots Only (Recommended — 3 to 7 PCs)</option>
+                      <option value="full_mirror">Full Mirror (Legacy 2-PC: Shots 1–7)</option>
+                    </select>
+                    <span className="text-[10px] text-slate-500 mt-0.5 block">
+                      Box Only syncs Box A &amp; B from PC 1 &amp; PC 2; each Book PC uploads directly to S3.
+                    </span>
+                  </div>
                 </div>
 
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                    Peer Port
-                  </label>
-                  <input
-                    type="number"
-                    value={config.peerPort || 3001}
-                    onChange={(e) => setConfig({ ...config, peerPort: parseInt(e.target.value, 10) || 3001 })}
-                    className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs outline-none font-mono focus:ring-2 focus:ring-brand-500"
-                  />
-                  <span className="text-[10px] text-slate-500 mt-0.5 block">
-                    Default is 3001.
-                  </span>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-start">
+                  <div className="sm:col-span-2 space-y-1.5">
+                    <label className="block text-[11px] font-bold text-slate-700">
+                      Box Source PC IP Addresses (PC 1 &amp; PC 2)
+                    </label>
+                    <div className="flex space-x-1.5">
+                      <input
+                        type="text"
+                        value={newPeerIpInput}
+                        onChange={(e) => setNewPeerIpInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            const raw = newPeerIpInput.trim();
+                            if (!raw) return;
+                            const port = config.peerPort || 3001;
+                            const addr = raw.includes(':') ? raw : `${raw}:${port}`;
+                            const existing = Array.isArray(config.peerIps) ? config.peerIps : [];
+                            if (!existing.includes(addr)) {
+                              const next = [...existing, addr];
+                              setConfig({ ...config, peerIps: next, peerIp: next[0].split(':')[0] });
+                            }
+                            setNewPeerIpInput('');
+                          }
+                        }}
+                        placeholder="e.g. 192.168.1.101"
+                        className="flex-1 px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs outline-none font-mono focus:ring-2 focus:ring-brand-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const raw = newPeerIpInput.trim();
+                          if (!raw) return;
+                          const port = config.peerPort || 3001;
+                          const addr = raw.includes(':') ? raw : `${raw}:${port}`;
+                          const existing = Array.isArray(config.peerIps) ? config.peerIps : [];
+                          if (!existing.includes(addr)) {
+                            const next = [...existing, addr];
+                            setConfig({ ...config, peerIps: next, peerIp: next[0].split(':')[0] });
+                          }
+                          setNewPeerIpInput('');
+                        }}
+                        className="px-3 py-1.5 bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold rounded-lg transition-colors cursor-pointer"
+                      >
+                        Add IP
+                      </button>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 pt-0.5">
+                      {(config.peerIps && config.peerIps.length > 0
+                        ? config.peerIps
+                        : config.peerIp
+                        ? [`${config.peerIp}:${config.peerPort || 3001}`]
+                        : []
+                      ).map((addr) => (
+                        <span
+                          key={addr}
+                          className="inline-flex items-center space-x-1.5 px-2 py-0.5 rounded-md bg-white border border-sky-200 text-sky-900 font-mono text-[11px] font-bold shadow-2xs"
+                        >
+                          <span>{addr}</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const next = (config.peerIps || []).filter(p => p !== addr);
+                              setConfig({ ...config, peerIps: next, peerIp: next[0] ? next[0].split(':')[0] : '' });
+                            }}
+                            className="text-slate-400 hover:text-red-500 font-bold cursor-pointer"
+                            title={`Remove ${addr}`}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      ))}
+                      {(!config.peerIps || config.peerIps.length === 0) && !config.peerIp && (
+                        <span className="text-[10px] text-slate-500">
+                          Auto-discovery active on UDP 3002 — optionally pin PC 1 &amp; PC 2 IPs here.
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                      Default Peer Port
+                    </label>
+                    <input
+                      type="number"
+                      value={config.peerPort || 3001}
+                      onChange={(e) => setConfig({ ...config, peerPort: parseInt(e.target.value, 10) || 3001 })}
+                      className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs outline-none font-mono focus:ring-2 focus:ring-brand-500"
+                    />
+                    <span className="text-[10px] text-slate-500 mt-0.5 block">
+                      Default is 3001.
+                    </span>
+                  </div>
                 </div>
               </div>
             )}

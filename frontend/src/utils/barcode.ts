@@ -55,9 +55,82 @@ export function isMatchingBoxNumber(boxA?: string, boxB?: string): boolean {
   return strippedA === strippedB;
 }
 
+interface ManifestIndex {
+  byExact: Map<string, ManifestItem[]>;
+  byClean: Map<string, ManifestItem[]>;
+  byDigits: Map<string, ManifestItem[]>;
+  byIssn: Map<string, ManifestItem[]>;
+  bySNo: Map<string, ManifestItem[]>;
+}
+
+const manifestIndexCache = new WeakMap<ManifestItem[], ManifestIndex>();
+
+function getOrBuildManifestIndex(manifestItems: ManifestItem[]): ManifestIndex {
+  const cached = manifestIndexCache.get(manifestItems);
+  if (cached) return cached;
+
+  const index: ManifestIndex = {
+    byExact: new Map(),
+    byClean: new Map(),
+    byDigits: new Map(),
+    byIssn: new Map(),
+    bySNo: new Map()
+  };
+
+  const add = (map: Map<string, ManifestItem[]>, key: string, item: ManifestItem) => {
+    if (!key) return;
+    const arr = map.get(key);
+    if (arr) arr.push(item);
+    else map.set(key, [item]);
+  };
+
+  for (let i = 0; i < manifestItems.length; i++) {
+    const item = manifestItems[i];
+    if (!item) continue;
+    const itemIsbnRaw = String(item.isbn || '').trim();
+    if (itemIsbnRaw) {
+      const itemLower = itemIsbnRaw.toLowerCase();
+      const itemClean = itemLower.replace(/[^a-z0-9]/g, '');
+      const itemDigits = itemIsbnRaw.replace(/[^0-9Xx]/g, '');
+      add(index.byExact, itemLower, item);
+      add(index.byClean, itemClean, item);
+      add(index.byDigits, itemDigits, item);
+      // Also index ISBN-13 core 9 digits for fast 10<->13 conversion
+      if (itemDigits.length === 13 && itemDigits.startsWith('978')) {
+        add(index.byDigits, itemDigits.slice(3, 12), item);
+      } else if (itemDigits.length === 10) {
+        add(index.byDigits, itemDigits.slice(0, 9), item);
+      }
+    }
+    if (item.printIssn) {
+      const issnRaw = String(item.printIssn).trim().toLowerCase();
+      const issnDigits = issnRaw.replace(/[^0-9Xx]/g, '');
+      add(index.byIssn, issnRaw, item);
+      add(index.byIssn, issnDigits, item);
+    }
+    if (item.sNo) {
+      add(index.bySNo, String(item.sNo).trim(), item);
+    }
+  }
+
+  manifestIndexCache.set(manifestItems, index);
+  return index;
+}
+
+function pickClientPreferred(candidates: ManifestItem[] | undefined, targetClientLower: string | null): ManifestItem | null {
+  if (!candidates || candidates.length === 0) return null;
+  if (!targetClientLower) return candidates[0];
+  for (let i = 0; i < candidates.length; i++) {
+    const item = candidates[i];
+    const itemClient = (item.client || (isJaguarLot(item.lotNumber, (item as any).project, item.client) ? 'Jaguar' : 'Mustang')).toLowerCase();
+    if (itemClient === targetClientLower) return item;
+  }
+  return candidates[0];
+}
+
 /**
- * Comprehensive manifest lookup helper: handles exact ISBN, sanitized, numeric,
- * 10/13-digit conversions, ISSN, and sNo.
+ * O(1) indexed manifest lookup helper: handles exact ISBN, sanitized, numeric,
+ * 10/13-digit conversions, ISSN, and sNo instantaneously even with 50,000+ rows.
  */
 export function findManifestMatch(rawInput: string, manifestItems: ManifestItem[] = [], activeClient?: string): ManifestItem | null {
   if (!rawInput || !manifestItems || manifestItems.length === 0) return null;
@@ -67,50 +140,32 @@ export function findManifestMatch(rawInput: string, manifestItems: ManifestItem[
   const digitsOnly = raw.replace(/[^0-9Xx]/g, '');
   const targetClientLower = activeClient ? activeClient.toLowerCase() : null;
 
-  let fallbackMatch: ManifestItem | null = null;
+  const index = getOrBuildManifestIndex(manifestItems);
 
-  for (let i = 0; i < manifestItems.length; i++) {
-    const item = manifestItems[i];
-    if (!item) continue;
-    const itemIsbnRaw = String(item.isbn || '').trim();
-    const itemLower = itemIsbnRaw.toLowerCase();
-    const itemClean = itemLower.replace(/[^a-z0-9]/g, '');
-    const itemDigits = itemIsbnRaw.replace(/[^0-9Xx]/g, '');
+  let found = pickClientPreferred(index.byExact.get(rawLower), targetClientLower);
+  if (found) return found;
 
-    let isMatch = false;
+  if (rawClean) {
+    found = pickClientPreferred(index.byClean.get(rawClean), targetClientLower);
+    if (found) return found;
+  }
 
-    // 1. Direct or sanitized match
-    if (itemLower === rawLower) isMatch = true;
-    else if (rawClean.length > 0 && itemClean === rawClean) isMatch = true;
-    // 2. Numeric / digits-only match
-    else if (digitsOnly.length > 0 && itemDigits.length > 0) {
-      if (itemDigits === digitsOnly) isMatch = true;
-      else if (digitsOnly.length === 13 && digitsOnly.startsWith('978') && digitsOnly.slice(3, 12) === itemDigits.slice(0, 9)) isMatch = true;
-      else if (itemDigits.length === 13 && itemDigits.startsWith('978') && itemDigits.slice(3, 12) === digitsOnly.slice(0, 9)) isMatch = true;
-    }
-
-    // 3. Print ISSN match
-    if (!isMatch && item.printIssn) {
-      const issnRaw = String(item.printIssn).trim().toLowerCase();
-      const issnDigits = issnRaw.replace(/[^0-9Xx]/g, '');
-      if (issnRaw === rawLower) isMatch = true;
-      else if (digitsOnly.length > 0 && issnDigits === digitsOnly) isMatch = true;
-    }
-
-    // 4. sNo match
-    if (!isMatch && item.sNo && String(item.sNo).trim() === raw) isMatch = true;
-
-    if (isMatch) {
-      if (!targetClientLower) return item;
-      const itemClient = (item.client || (isJaguarLot(item.lotNumber, (item as any).project, item.client) ? 'Jaguar' : 'Mustang')).toLowerCase();
-      if (itemClient === targetClientLower) {
-        return item;
-      }
-      if (!fallbackMatch) fallbackMatch = item;
+  if (digitsOnly) {
+    found = pickClientPreferred(index.byDigits.get(digitsOnly), targetClientLower);
+    if (found) return found;
+    if (digitsOnly.length === 13 && digitsOnly.startsWith('978')) {
+      found = pickClientPreferred(index.byDigits.get(digitsOnly.slice(3, 12)), targetClientLower);
+      if (found) return found;
+    } else if (digitsOnly.length === 10) {
+      found = pickClientPreferred(index.byDigits.get(digitsOnly.slice(0, 9)), targetClientLower);
+      if (found) return found;
     }
   }
 
-  return fallbackMatch;
+  found = pickClientPreferred(index.byIssn.get(rawLower) || (digitsOnly ? index.byIssn.get(digitsOnly) : undefined), targetClientLower);
+  if (found) return found;
+
+  return pickClientPreferred(index.bySNo.get(raw), targetClientLower);
 }
 
 /**
