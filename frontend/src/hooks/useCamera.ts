@@ -4,7 +4,6 @@ import {
   CameraResolutionPreset,
   CameraCaptureMode,
   CAMERA_RESOLUTION_PRESETS,
-  NATIVE_MAX_RESOLUTION,
   CameraHardwareCapabilities,
   CameraHardwareSettings,
   CameraImageAdjustments,
@@ -32,15 +31,52 @@ export interface CaptureResult {
   usedStillPhoto?: boolean;
 }
 
+// Descending exact native sensor modes (4:3 document modes prioritized first to match Windows Camera App CZUR pins,
+// including 3264x2448 8MP 4:3 which works reliably even if Chromium caps video streams at <= 4096px wide)
+const NATIVE_MAX_EXACT_MODES = [
+  { label: '19.5mp-5104x3828', width: 5104, height: 3828, aspect: '4:3' },
+  { label: '15.9mp-4608x3456', width: 4608, height: 3456, aspect: '4:3' },
+  { label: '12mp-4000x3000', width: 4000, height: 3000, aspect: '4:3' },
+  { label: '8mp-3264x2448', width: 3264, height: 2448, aspect: '4:3' },
+  { label: '5mp-2592x1944', width: 2592, height: 1944, aspect: '4:3' },
+  { label: '4mp-2304x1728', width: 2304, height: 1728, aspect: '4:3' },
+  { label: '4k-3840x2160', width: 3840, height: 2160, aspect: '16:9' },
+  { label: '5.3mp-3072x1728', width: 3072, height: 1728, aspect: '16:9' }
+] as const;
+
+function getExactFallbackModesForPreset(preset: string) {
+  if (preset === 'max') {
+    return [...NATIVE_MAX_EXACT_MODES];
+  }
+  const found = CAMERA_RESOLUTION_PRESETS.find((p) => p.id === preset);
+  if (!found) {
+    return [...NATIVE_MAX_EXACT_MODES];
+  }
+  const targetPixels = found.width * found.height;
+  // Walk requested preset first, then descending modes matching its aspect ratio, then remaining high-res modes
+  const lowerModes = NATIVE_MAX_EXACT_MODES.filter((m) => {
+    if (m.width === found.width && m.height === found.height) return false;
+    return m.width * m.height <= targetPixels;
+  });
+  const sameAspect = lowerModes.filter((m) => m.aspect === found.aspect);
+  const otherAspect = lowerModes.filter((m) => m.aspect !== found.aspect);
+  return [
+    { label: `${found.id}-${found.width}x${found.height}`, width: found.width, height: found.height, aspect: found.aspect },
+    ...sameAspect,
+    ...otherAspect
+  ];
+}
+
 function getResolutionConstraints(
   preset: string,
   useExact: boolean = false
 ): { width: { ideal?: number; exact?: number }; height: { ideal?: number; exact?: number } } {
   if (preset === 'max') {
-    // Native Max (Auto - Highest) always locks to Full HD 1920x1080
-    return useExact
-      ? { width: { exact: NATIVE_MAX_RESOLUTION.width }, height: { exact: NATIVE_MAX_RESOLUTION.height } }
-      : { width: { ideal: NATIVE_MAX_RESOLUTION.width }, height: { ideal: NATIVE_MAX_RESOLUTION.height } };
+    // Request an upper-bound 4:3 ideal so Chromium's constraint solver picks the true highest native sensor mode
+    return {
+      width: { ideal: 8192 },
+      height: { ideal: 6144 }
+    };
   }
   const found = CAMERA_RESOLUTION_PRESETS.find((p) => p.id === preset);
   if (found) {
@@ -48,9 +84,10 @@ function getResolutionConstraints(
       ? { width: { exact: found.width }, height: { exact: found.height } }
       : { width: { ideal: found.width }, height: { ideal: found.height } };
   }
-  return useExact
-    ? { width: { exact: NATIVE_MAX_RESOLUTION.width }, height: { exact: NATIVE_MAX_RESOLUTION.height } }
-    : { width: { ideal: NATIVE_MAX_RESOLUTION.width }, height: { ideal: NATIVE_MAX_RESOLUTION.height } };
+  return {
+    width: { ideal: 8192 },
+    height: { ideal: 6144 }
+  };
 }
 
 function extractNumericRange(cap: any): CameraNumericRange | undefined {
@@ -133,6 +170,7 @@ export function useCamera() {
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [resolution, setResolution] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
   const [photoMaxResolution, setPhotoMaxResolution] = useState<{ width: number; height: number } | null>(null);
+  const [lastCaptureInfo, setLastCaptureInfo] = useState<{ width: number; height: number; usedStillPhoto: boolean } | null>(null);
 
   // Camera Quality, Resolution & Capture Mode Configuration
   const [resolutionPreset, setResolutionPresetState] = useState<CameraResolutionPreset>(() => {
@@ -180,6 +218,34 @@ export function useCamera() {
   const [flipVertical, setFlipVerticalState] = useState<boolean>(() => {
     return localStorage.getItem('journal_camera_flip_v') === 'true';
   });
+  const [zoomLevel, setZoomLevelState] = useState<number>(() => {
+    const saved = parseFloat(localStorage.getItem('journal_camera_zoom') || '1');
+    if (Number.isFinite(saved) && saved >= 1 && saved <= 4) {
+      return Math.round(saved * 100) / 100;
+    }
+    return 1;
+  });
+  const zoomLevelRef = useRef<number>(zoomLevel);
+  zoomLevelRef.current = zoomLevel;
+
+  const setZoomLevel = useCallback((next: number) => {
+    const clamped = Math.round(Math.min(4, Math.max(1, next)) * 100) / 100;
+    setZoomLevelState(clamped);
+    zoomLevelRef.current = clamped;
+    localStorage.setItem('journal_camera_zoom', String(clamped));
+  }, []);
+
+  const zoomIn = useCallback(() => {
+    setZoomLevel(zoomLevelRef.current + 0.25);
+  }, [setZoomLevel]);
+
+  const zoomOut = useCallback(() => {
+    setZoomLevel(zoomLevelRef.current - 0.25);
+  }, [setZoomLevel]);
+
+  const resetZoom = useCallback(() => {
+    setZoomLevel(1);
+  }, [setZoomLevel]);
 
   const setRotation = useCallback((deg: number) => {
     const normalized = ((deg % 360) + 360) % 360;
@@ -429,26 +495,35 @@ export function useCamera() {
     }
 
     const preset = overridePreset || resolutionPresetRef.current || 'max';
-    const exactResConstraints = getResolutionConstraints(preset, true);
     const idealResConstraints = getResolutionConstraints(preset, false);
+    const exactModesToTry = getExactFallbackModesForPreset(preset);
     const requestedDeviceId = deviceId && deviceId.trim() ? deviceId.trim() : undefined;
 
     try {
-      // Build progressive fallback ladder so Windows UVC cameras never fail just because an aggressive resolution/deviceId is rejected
+      // Build progressive fallback ladder prioritizing exact 4:3 high-MP sensor pins so Chromium
+      // locks 5104x3828 -> 4608x3456 -> 3264x2448 instead of silently downgrading to 16:9 1080p
       const attemptSpecs: { label: string; video: MediaTrackConstraints | boolean; usedFullPreset: boolean }[] = [];
 
       if (requestedDeviceId) {
-        attemptSpecs.push({
-          label: 'target-exact-preset',
-          video: { deviceId: { exact: requestedDeviceId }, ...exactResConstraints },
-          usedFullPreset: true
-        });
+        for (let i = 0; i < exactModesToTry.length; i++) {
+          const mode = exactModesToTry[i];
+          attemptSpecs.push({
+            label: `target-exact-${mode.label}`,
+            video: {
+              deviceId: { exact: requestedDeviceId },
+              width: { exact: mode.width },
+              height: { exact: mode.height },
+              aspectRatio: { ideal: mode.width / mode.height }
+            },
+            usedFullPreset: i === 0
+          });
+        }
         attemptSpecs.push({
           label: 'target-ideal-preset',
           video: { deviceId: { exact: requestedDeviceId }, ...idealResConstraints },
           usedFullPreset: true
         });
-        if (preset !== 'max' && preset !== '1080p') {
+        if (preset !== '1080p') {
           attemptSpecs.push({
             label: 'target-1080p',
             video: { deviceId: { exact: requestedDeviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } },
@@ -468,17 +543,24 @@ export function useCamera() {
       }
 
       // Default / fallback camera attempts (no restrictive exact deviceId or facingMode that can break desktop UVC cams)
-      attemptSpecs.push({
-        label: 'default-exact-preset',
-        video: { ...exactResConstraints },
-        usedFullPreset: true
-      });
+      for (let i = 0; i < exactModesToTry.length; i++) {
+        const mode = exactModesToTry[i];
+        attemptSpecs.push({
+          label: `default-exact-${mode.label}`,
+          video: {
+            width: { exact: mode.width },
+            height: { exact: mode.height },
+            aspectRatio: { ideal: mode.width / mode.height }
+          },
+          usedFullPreset: i === 0
+        });
+      }
       attemptSpecs.push({
         label: 'default-ideal-preset',
         video: { ...idealResConstraints },
         usedFullPreset: true
       });
-      if (preset !== 'max' && preset !== '1080p') {
+      if (preset !== '1080p') {
         attemptSpecs.push({
           label: 'default-1080p',
           video: { width: { ideal: 1920 }, height: { ideal: 1080 } },
@@ -573,7 +655,7 @@ export function useCamera() {
 
       let videoTrack = stream.getVideoTracks()[0];
 
-      // Inspect capabilities & safely enforce exact 1920x1080 lock when preset is 'max'
+      // Inspect capabilities & safely upgrade to true native max sensor resolution when preset is 'max'
       let rawCaps: any = null;
       try {
         rawCaps = (videoTrack as any)?.getCapabilities?.() || null;
@@ -586,32 +668,32 @@ export function useCamera() {
         preset === 'max' &&
         openedWithFullPreset &&
         videoTrack &&
+        rawCaps?.width?.max &&
+        rawCaps?.height?.max &&
         !failedMaxUpgradeDevicesRef.current.has(devIdForUpgrade)
       ) {
-        const targetW = NATIVE_MAX_RESOLUTION.width;
-        const targetH = NATIVE_MAX_RESOLUTION.height;
-        const canSupportTarget =
-          !rawCaps?.width?.max ||
-          !rawCaps?.height?.max ||
-          (rawCaps.width.max >= targetW && rawCaps.height.max >= targetH);
+        const targetW = rawCaps.width.max;
+        const targetH = rawCaps.height.max;
+        const curPixels = (initialSettings?.width || 0) * (initialSettings?.height || 0);
+        const maxPixels = targetW * targetH;
 
-        if (canSupportTarget && (initialSettings?.width !== targetW || initialSettings?.height !== targetH)) {
-          let locked = false;
+        if (maxPixels > curPixels) {
+          let upgraded = false;
           try {
             await videoTrack.applyConstraints({
               width: { exact: targetW },
               height: { exact: targetH }
             });
             const afterSettings = videoTrack.getSettings();
-            if (afterSettings.width === targetW && afterSettings.height === targetH) {
-              locked = true;
+            if ((afterSettings.width || 0) * (afterSettings.height || 0) > curPixels) {
+              upgraded = true;
             }
-          } catch (lockErr) {
-            console.warn('[useCamera] 1920x1080 applyConstraints fallback:', lockErr);
+          } catch (upgradeErr) {
+            console.warn('[useCamera] Native max applyConstraints fallback:', upgradeErr);
           }
 
-          // Windows UVC/MediaFoundation often keeps the initial pin unless stream is reopened at exact 1920x1080
-          if (!locked) {
+          // Windows UVC/MediaFoundation often keeps the initial pin unless stream is reopened at exact max dimensions
+          if (!upgraded) {
             const fallbackW = initialSettings?.width || 1920;
             const fallbackH = initialSettings?.height || 1080;
             try {
@@ -648,7 +730,7 @@ export function useCamera() {
               videoTrack = stream.getVideoTracks()[0];
               rawCaps = (videoTrack as any)?.getCapabilities?.() || rawCaps;
             } catch (reopenErr) {
-              console.warn('[useCamera] Reopen at 1920x1080 failed, recovering working stream:', reopenErr);
+              console.warn('[useCamera] Reopen at max sensor resolution failed, recovering working stream:', reopenErr);
               failedMaxUpgradeDevicesRef.current.add(devIdForUpgrade);
               await new Promise((resolve) => setTimeout(resolve, 220));
               if (requestId !== activeRequestId.current) return;
@@ -753,20 +835,23 @@ export function useCamera() {
         setHardwareSettings({});
       }
 
-      // Probe hardware still-photo capabilities (Windows Camera Photo Pin equivalent)
+      // Probe hardware still-photo capabilities (Windows Camera Photo Pin equivalent — allow up to 3.5s for high-MP CZUR sensors)
       setPhotoMaxResolution(null);
       if (videoTrack && 'ImageCapture' in window) {
         try {
           const ic = new (window as any).ImageCapture(videoTrack);
           const photoCaps = await Promise.race([
             ic.getPhotoCapabilities(),
-            new Promise<null>((resolve) => setTimeout(() => resolve(null), 1000))
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500))
           ]);
           if (photoCaps?.imageWidth?.max && photoCaps?.imageHeight?.max) {
             setPhotoMaxResolution({
               width: photoCaps.imageWidth.max,
               height: photoCaps.imageHeight.max
             });
+            console.info(
+              `[useCamera] Hardware still-photo pin detected: max ${photoCaps.imageWidth.max}x${photoCaps.imageHeight.max}`
+            );
           }
         } catch (icErr) {
           // Camera does not support still-photo capabilities; stream mode handles capture cleanly
@@ -998,7 +1083,7 @@ export function useCamera() {
     }
   }, [isTorchOn]);
 
-  // Process a raw video element or full-res ImageBitmap into a watermarked, tuned JPEG
+  // Process a raw video element or full-res ImageBitmap into a watermarked, tuned JPEG (preserving 100% of native sensor pixels)
   const renderSourceToCaptureResult = useCallback((
     source: CanvasImageSource,
     srcWidth: number,
@@ -1008,64 +1093,24 @@ export function useCamera() {
   ): CaptureResult | null => {
     const quality = Math.min(1, Math.max(0.5, opts.quality ?? 1));
     const adj = opts.adjustments || imageAdjustmentsRef.current || SUPER_CLEAR_CAMERA_ADJUSTMENTS;
-    const isNativeMax = resolutionPresetRef.current === 'max';
+    const effectiveZoom = Math.min(4, Math.max(1, zoomLevelRef.current || 1));
 
-    // When Native Max (Auto - Highest) is active, guarantee output is always 1920x1080 (or 1080x1920 if rotated 90/270)
-    const outW = isNativeMax ? NATIVE_MAX_RESOLUTION.width : srcWidth;
-    const outH = isNativeMax ? NATIVE_MAX_RESOLUTION.height : srcHeight;
+    // Lossless center-crop from native full-sensor pixels when zoomed in (matches live viewfinder 1:1)
+    const cropW = effectiveZoom > 1 ? Math.max(64, Math.round(srcWidth / effectiveZoom)) : srcWidth;
+    const cropH = effectiveZoom > 1 ? Math.max(64, Math.round(srcHeight / effectiveZoom)) : srcHeight;
+    const sx = Math.round((srcWidth - cropW) / 2);
+    const sy = Math.round((srcHeight - cropH) / 2);
 
     const canvas = document.createElement('canvas');
     const isSwapped = rotation === 90 || rotation === 270;
-    canvas.width = isSwapped ? outH : outW;
-    canvas.height = isSwapped ? outW : outH;
+    canvas.width = isSwapped ? cropH : cropW;
+    canvas.height = isSwapped ? cropW : cropH;
 
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) return null;
 
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
-
-    // Compute aspect-preserving source crop rect (zero distortion; zero crop when source is already 16:9)
-    let sx = 0;
-    let sy = 0;
-    let sw = srcWidth;
-    let sh = srcHeight;
-    if (srcWidth !== outW || srcHeight !== outH) {
-      const srcAspect = srcWidth / srcHeight;
-      const dstAspect = outW / outH;
-      if (Math.abs(srcAspect - dstAspect) > 0.01) {
-        if (srcAspect > dstAspect) {
-          sw = Math.round(srcHeight * dstAspect);
-          sx = Math.round((srcWidth - sw) / 2);
-        } else {
-          sh = Math.round(srcWidth / dstAspect);
-          sy = Math.round((srcHeight - sh) / 2);
-        }
-      }
-    }
-
-    // Two-step supersampling if downscaling > 2x (prevents aliasing on high-MP still captures)
-    let drawSource: CanvasImageSource = source;
-    let drawSx = sx;
-    let drawSy = sy;
-    let drawSw = sw;
-    let drawSh = sh;
-    if (sw > outW * 2 && sh > outH * 2) {
-      const midCanvas = document.createElement('canvas');
-      midCanvas.width = outW * 2;
-      midCanvas.height = outH * 2;
-      const midCtx = midCanvas.getContext('2d');
-      if (midCtx) {
-        midCtx.imageSmoothingEnabled = true;
-        midCtx.imageSmoothingQuality = 'high';
-        midCtx.drawImage(source, sx, sy, sw, sh, 0, 0, midCanvas.width, midCanvas.height);
-        drawSource = midCanvas;
-        drawSx = 0;
-        drawSy = 0;
-        drawSw = midCanvas.width;
-        drawSh = midCanvas.height;
-      }
-    }
 
     const hasCssFilter =
       adj.brightness !== 100 || adj.contrast !== 100 || adj.saturation !== 100;
@@ -1077,7 +1122,7 @@ export function useCamera() {
     ctx.translate(canvas.width / 2, canvas.height / 2);
     ctx.rotate((rotation * Math.PI) / 180);
     ctx.scale(flipHorizontal ? -1 : 1, flipVertical ? -1 : 1);
-    ctx.drawImage(drawSource, drawSx, drawSy, drawSw, drawSh, -outW / 2, -outH / 2, outW, outH);
+    ctx.drawImage(source, sx, sy, cropW, cropH, -cropW / 2, -cropH / 2, cropW, cropH);
     ctx.restore();
     ctx.filter = 'none';
 
@@ -1111,6 +1156,11 @@ export function useCamera() {
     }
 
     const base64Data = canvas.toDataURL('image/jpeg', quality);
+    setLastCaptureInfo({
+      width: canvas.width,
+      height: canvas.height,
+      usedStillPhoto
+    });
 
     return {
       base64Data,
@@ -1142,19 +1192,32 @@ export function useCamera() {
           const photoSettings: Record<string, number> = {};
 
           const preset = resolutionPresetRef.current;
-          const maxPhoto = photoMaxResolutionRef.current;
+          let maxPhoto = photoMaxResolutionRef.current;
+
+          // Lazy-probe hardware still-photo capabilities if initial startup probe timed out
+          if (!maxPhoto) {
+            try {
+              const lazyCaps = await Promise.race([
+                imageCapture.getPhotoCapabilities(),
+                new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000))
+              ]);
+              if (lazyCaps?.imageWidth?.max && lazyCaps?.imageHeight?.max) {
+                maxPhoto = { width: lazyCaps.imageWidth.max, height: lazyCaps.imageHeight.max };
+                setPhotoMaxResolution(maxPhoto);
+              }
+            } catch (e) {}
+          }
+
           if (preset === 'max') {
-            photoSettings.imageWidth = maxPhoto
-              ? Math.min(NATIVE_MAX_RESOLUTION.width, maxPhoto.width)
-              : NATIVE_MAX_RESOLUTION.width;
-            photoSettings.imageHeight = maxPhoto
-              ? Math.min(NATIVE_MAX_RESOLUTION.height, maxPhoto.height)
-              : NATIVE_MAX_RESOLUTION.height;
+            if (maxPhoto) {
+              photoSettings.imageWidth = maxPhoto.width;
+              photoSettings.imageHeight = maxPhoto.height;
+            }
           } else {
             const presetObj = CAMERA_RESOLUTION_PRESETS.find((p) => p.id === preset);
-            if (presetObj && maxPhoto) {
-              photoSettings.imageWidth = Math.min(presetObj.width, maxPhoto.width);
-              photoSettings.imageHeight = Math.min(presetObj.height, maxPhoto.height);
+            if (presetObj) {
+              photoSettings.imageWidth = maxPhoto ? Math.min(presetObj.width, maxPhoto.width) : presetObj.width;
+              photoSettings.imageHeight = maxPhoto ? Math.min(presetObj.height, maxPhoto.height) : presetObj.height;
             }
           }
 
@@ -1163,7 +1226,7 @@ export function useCamera() {
               return await Promise.race([
                 imageCapture.takePhoto(Object.keys(photoSettings).length > 0 ? photoSettings : undefined),
                 new Promise<never>((_, reject) =>
-                  setTimeout(() => reject(new Error('takePhoto timeout')), 2500)
+                  setTimeout(() => reject(new Error('takePhoto timeout')), 5000)
                 )
               ]);
             } catch (paramErr) {
@@ -1172,7 +1235,7 @@ export function useCamera() {
                 return await Promise.race([
                   imageCapture.takePhoto(),
                   new Promise<never>((_, reject) =>
-                    setTimeout(() => reject(new Error('takePhoto retry timeout')), 2500)
+                    setTimeout(() => reject(new Error('takePhoto retry timeout')), 5000)
                   )
                 ]);
               }
@@ -1187,21 +1250,10 @@ export function useCamera() {
             try {
               const streamPixels = (video.videoWidth || 0) * (video.videoHeight || 0);
               const stillPixels = bitmap.width * bitmap.height;
-              const targetAspect = NATIVE_MAX_RESOLUTION.width / NATIVE_MAX_RESOLUTION.height;
-              const stillAspect = bitmap.height > 0 ? bitmap.width / bitmap.height : 0;
-              const isStream1080p =
-                video.videoWidth === NATIVE_MAX_RESOLUTION.width &&
-                video.videoHeight === NATIVE_MAX_RESOLUTION.height;
-              const isStillMatching16x9 = Math.abs(stillAspect - targetAspect) < 0.06;
 
-              // For Native Max (1920x1080), only prefer still photo if it preserves 16:9 framing and >= stream resolution
-              const shouldUseStill =
-                bitmap.width >= 20 &&
-                bitmap.height >= 20 &&
-                stillPixels >= streamPixels &&
-                (preset !== 'max' || !isStream1080p || isStillMatching16x9);
-
-              if (shouldUseStill) {
+              // Never allow a lower-resolution UVC still pin to downgrade a higher-resolution live video stream,
+              // but always accept full-sensor high-MP still photos (e.g. 4:3 19.5MP / 12MP / 8MP) for crisp readable text
+              if (bitmap.width >= 20 && bitmap.height >= 20 && stillPixels >= streamPixels) {
                 const stillResult = renderSourceToCaptureResult(
                   bitmap,
                   bitmap.width,
@@ -1212,9 +1264,9 @@ export function useCamera() {
                 if (stillResult) {
                   return stillResult;
                 }
-              } else {
+              } else if (stillPixels < streamPixels) {
                 console.info(
-                  `[useCamera] Still photo (${bitmap.width}x${bitmap.height}) bypassed in favor of locked 1920x1080 live stream (${video.videoWidth}x${video.videoHeight}).`
+                  `[useCamera] Still photo (${bitmap.width}x${bitmap.height}) is smaller than live stream (${video.videoWidth}x${video.videoHeight}); using higher-res stream frame.`
                 );
               }
             } finally {
@@ -1309,6 +1361,7 @@ export function useCamera() {
     cameraError,
     resolution,
     photoMaxResolution,
+    lastCaptureInfo,
     resolutionPreset,
     captureMode,
     imageAdjustments,
@@ -1317,6 +1370,11 @@ export function useCamera() {
     rotation,
     flipHorizontal,
     flipVertical,
+    zoomLevel,
+    setZoomLevel,
+    zoomIn,
+    zoomOut,
+    resetZoom,
     rotateCamera,
     toggleFlipHorizontal,
     toggleFlipVertical,

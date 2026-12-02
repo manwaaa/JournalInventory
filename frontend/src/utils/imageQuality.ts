@@ -76,9 +76,9 @@ export function isImageBlurry(sharpnessScore: number, threshold: number = 28): b
 }
 
 /**
- * Applies a 3x3 Gaussian Luminance Unsharp-Mask clarity filter directly onto a canvas.
- * Sharpens text, barcodes, and book details evenly in all directions (including diagonals)
- * while preserving clean color channels (no chroma noise speckles) and clamping halos.
+ * Applies a resolution-aware Gaussian Luminance Unsharp-Mask clarity filter directly onto a canvas.
+ * Uses a 5x5 separable Gaussian kernel on high-MP captures (>= 2400px wide) so printed letter strokes
+ * and barcodes sharpen crisply without amplifying single-pixel sensor grain, and a 3x3 kernel on smaller frames.
  * @param canvas Target canvas containing the captured photo
  * @param amount Clarity strength from 0 to 100 (0 = no-op)
  */
@@ -89,15 +89,15 @@ export function applySharpnessBoost(canvas: HTMLCanvasElement, amount: number): 
 
   const w = canvas.width;
   const h = canvas.height;
-  if (w < 3 || h < 3) return;
+  if (w < 5 || h < 5) return;
 
   const normalized = Math.min(1, Math.max(0, amount / 100));
-  // Fixed-point strength (0..2.1x) tuned for crisp document/book text without harsh ringing
-  const strengthFixed = Math.round(normalized * 2.1 * 256);
+  // Fixed-point strength (0..2.4x) tuned for crisp document/book text without harsh ringing
+  const strengthFixed = Math.round(normalized * 2.4 * 256);
   // Subtle noise-coring threshold prevents amplifying flat-paper sensor grain
-  const coringThreshold = 2;
+  const coringThreshold = w >= 2400 ? 3 : 2;
   // Clamp per-pixel luminance delta to eliminate white/black halo ringing around bold text
-  const maxDelta = Math.round(28 + normalized * 34);
+  const maxDelta = Math.round(30 + normalized * 38);
 
   const imgData = ctx.getImageData(0, 0, w, h);
   const src = imgData.data;
@@ -109,49 +109,108 @@ export function applySharpnessBoost(canvas: HTMLCanvasElement, amount: number): 
     luma[p] = (77 * src[i] + 150 * src[i + 1] + 29 * src[i + 2] + 128) >> 8;
   }
 
-  // 2. Apply isotropic 3x3 Gaussian unsharp mask to luminance and add delta equally to RGB
-  for (let y = 1; y < h - 1; y++) {
-    const rowOffset = y * w;
-    const prevRow = rowOffset - w;
-    const nextRow = rowOffset + w;
-
-    for (let x = 1; x < w - 1; x++) {
-      const p = rowOffset + x;
-      const pPrev = prevRow + x;
-      const pNext = nextRow + x;
-
-      const center = luma[p];
-      const blur =
-        (luma[pPrev - 1] +
-          (luma[pPrev] << 1) +
-          luma[pPrev + 1] +
-          (luma[p - 1] << 1) +
-          (center << 2) +
-          (luma[p + 1] << 1) +
-          luma[pNext - 1] +
-          (luma[pNext] << 1) +
-          luma[pNext + 1] +
-          8) >>
-        4;
-
-      const diff = center - blur;
-      if (diff >= -coringThreshold && diff <= coringThreshold) {
-        continue;
+  // 2. Apply luminance unsharp mask
+  if (w >= 2400) {
+    // Separable 5x5 Gaussian blur ([1, 4, 6, 4, 1] / 16) ideal for 5MP–19.5MP document text strokes
+    const horiz = new Uint8Array(pixelCount);
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      horiz[row] = luma[row];
+      horiz[row + 1] = luma[row + 1];
+      horiz[row + w - 2] = luma[row + w - 2];
+      horiz[row + w - 1] = luma[row + w - 1];
+      for (let x = 2; x < w - 2; x++) {
+        const idx = row + x;
+        horiz[idx] =
+          (luma[idx - 2] +
+            (luma[idx - 1] << 2) +
+            luma[idx] * 6 +
+            (luma[idx + 1] << 2) +
+            luma[idx + 2] +
+            8) >>
+          4;
       }
+    }
 
-      const effectiveDiff = diff > 0 ? diff - coringThreshold : diff + coringThreshold;
-      let delta = (strengthFixed * effectiveDiff) >> 8;
-      if (delta > maxDelta) delta = maxDelta;
-      else if (delta < -maxDelta) delta = -maxDelta;
+    const w2 = w << 1;
+    for (let y = 2; y < h - 2; y++) {
+      const row = y * w;
+      for (let x = 2; x < w - 2; x++) {
+        const p = row + x;
+        const blur =
+          (horiz[p - w2] +
+            (horiz[p - w] << 2) +
+            horiz[p] * 6 +
+            (horiz[p + w] << 2) +
+            horiz[p + w2] +
+            8) >>
+          4;
 
-      const idx = p << 2;
-      const r = src[idx] + delta;
-      const g = src[idx + 1] + delta;
-      const b = src[idx + 2] + delta;
+        const diff = luma[p] - blur;
+        if (diff >= -coringThreshold && diff <= coringThreshold) {
+          continue;
+        }
 
-      src[idx] = r < 0 ? 0 : r > 255 ? 255 : r;
-      src[idx + 1] = g < 0 ? 0 : g > 255 ? 255 : g;
-      src[idx + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
+        const effectiveDiff = diff > 0 ? diff - coringThreshold : diff + coringThreshold;
+        let delta = (strengthFixed * effectiveDiff) >> 8;
+        if (delta > maxDelta) delta = maxDelta;
+        else if (delta < -maxDelta) delta = -maxDelta;
+
+        const idx = p << 2;
+        const r = src[idx] + delta;
+        const g = src[idx + 1] + delta;
+        const b = src[idx + 2] + delta;
+
+        src[idx] = r < 0 ? 0 : r > 255 ? 255 : r;
+        src[idx + 1] = g < 0 ? 0 : g > 255 ? 255 : g;
+        src[idx + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
+      }
+    }
+  } else {
+    // 3x3 Gaussian unsharp mask for standard resolutions (< 2400px wide)
+    for (let y = 1; y < h - 1; y++) {
+      const rowOffset = y * w;
+      const prevRow = rowOffset - w;
+      const nextRow = rowOffset + w;
+
+      for (let x = 1; x < w - 1; x++) {
+        const p = rowOffset + x;
+        const pPrev = prevRow + x;
+        const pNext = nextRow + x;
+
+        const center = luma[p];
+        const blur =
+          (luma[pPrev - 1] +
+            (luma[pPrev] << 1) +
+            luma[pPrev + 1] +
+            (luma[p - 1] << 1) +
+            (center << 2) +
+            (luma[p + 1] << 1) +
+            luma[pNext - 1] +
+            (luma[pNext] << 1) +
+            luma[pNext + 1] +
+            8) >>
+          4;
+
+        const diff = center - blur;
+        if (diff >= -coringThreshold && diff <= coringThreshold) {
+          continue;
+        }
+
+        const effectiveDiff = diff > 0 ? diff - coringThreshold : diff + coringThreshold;
+        let delta = (strengthFixed * effectiveDiff) >> 8;
+        if (delta > maxDelta) delta = maxDelta;
+        else if (delta < -maxDelta) delta = -maxDelta;
+
+        const idx = p << 2;
+        const r = src[idx] + delta;
+        const g = src[idx + 1] + delta;
+        const b = src[idx + 2] + delta;
+
+        src[idx] = r < 0 ? 0 : r > 255 ? 255 : r;
+        src[idx + 1] = g < 0 ? 0 : g > 255 ? 255 : g;
+        src[idx + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
+      }
     }
   }
 

@@ -215,6 +215,7 @@ export function App() {
     cameraError,
     resolution,
     photoMaxResolution,
+    lastCaptureInfo,
     resolutionPreset,
     captureMode,
     imageAdjustments,
@@ -223,6 +224,11 @@ export function App() {
     rotation,
     flipHorizontal,
     flipVertical,
+    zoomLevel,
+    setZoomLevel,
+    zoomIn,
+    zoomOut,
+    resetZoom,
     rotateCamera,
     toggleFlipHorizontal,
     toggleFlipVertical,
@@ -2317,6 +2323,11 @@ export function App() {
                   rotation={rotation}
                   flipHorizontal={flipHorizontal}
                   flipVertical={flipVertical}
+                  zoomLevel={zoomLevel}
+                  onZoomChange={setZoomLevel}
+                  onZoomIn={zoomIn}
+                  onZoomOut={zoomOut}
+                  onResetZoom={resetZoom}
                   onRotate={rotateCamera}
                   onToggleFlipH={toggleFlipHorizontal}
                   onToggleFlipV={toggleFlipVertical}
@@ -2324,6 +2335,7 @@ export function App() {
                   onEnsureStream={ensureStreamPlaying}
                   onRetryCamera={retryCamera}
                   photoMaxResolution={photoMaxResolution}
+                  lastCaptureInfo={lastCaptureInfo}
                   resolutionPreset={resolutionPreset}
                   captureMode={captureMode}
                   imageQuality={systemConfig?.imageQuality ?? 1}

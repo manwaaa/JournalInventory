@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Camera, CameraOff, RefreshCw, AlertCircle, Zap, ZapOff, ArrowRight, Package, ArrowLeftRight, Check, CheckCircle2, RotateCcw, RotateCw, FlipHorizontal, FlipVertical, SlidersHorizontal, X, Sparkles } from 'lucide-react';
+import { Camera, CameraOff, RefreshCw, AlertCircle, Zap, ZapOff, ArrowRight, Package, ArrowLeftRight, Check, CheckCircle2, RotateCcw, RotateCw, FlipHorizontal, FlipVertical, SlidersHorizontal, X, Sparkles, ZoomIn, ZoomOut } from 'lucide-react';
 import {
   CameraDevice,
   CaptureStep,
@@ -8,7 +8,6 @@ import {
   CameraResolutionPreset,
   CameraCaptureMode,
   CAMERA_RESOLUTION_PRESETS,
-  NATIVE_MAX_RESOLUTION,
   CameraHardwareCapabilities,
   CameraHardwareSettings,
   CameraImageAdjustments,
@@ -47,6 +46,11 @@ interface CameraViewfinderProps {
   rotation?: number;
   flipHorizontal?: boolean;
   flipVertical?: boolean;
+  zoomLevel?: number;
+  onZoomChange?: (zoom: number) => void;
+  onZoomIn?: () => void;
+  onZoomOut?: () => void;
+  onResetZoom?: () => void;
   onRotate?: () => void;
   onToggleFlipH?: () => void;
   onToggleFlipV?: () => void;
@@ -54,6 +58,7 @@ interface CameraViewfinderProps {
   onEnsureStream?: () => void;
   onRetryCamera?: () => void;
   photoMaxResolution?: { width: number; height: number } | null;
+  lastCaptureInfo?: { width: number; height: number; usedStillPhoto: boolean } | null;
   resolutionPreset?: CameraResolutionPreset;
   captureMode?: CameraCaptureMode;
   imageQuality?: number;
@@ -101,6 +106,11 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   rotation = 0,
   flipHorizontal = false,
   flipVertical = false,
+  zoomLevel = 1,
+  onZoomChange,
+  onZoomIn,
+  onZoomOut,
+  onResetZoom,
   onRotate,
   onToggleFlipH,
   onToggleFlipV,
@@ -108,6 +118,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   onEnsureStream,
   onRetryCamera,
   photoMaxResolution = null,
+  lastCaptureInfo = null,
   resolutionPreset = 'max',
   captureMode = 'still_photo',
   imageQuality = 1,
@@ -133,22 +144,31 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     }
   }, [videoRef]);
 
-  // Keyboard shortcut listener for 'C' (swap cameras)
+  // Keyboard shortcut listener for 'C' (swap cameras) and '+' / '-' / '0' (zoom in / out / reset)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) {
         return;
       }
       if ((e.key === 'c' || e.key === 'C') && devices.length > 1 && onQuickSwitchCamera) {
         e.preventDefault();
         onQuickSwitchCamera();
+      } else if ((e.key === '+' || e.key === '=') && !e.ctrlKey && !e.metaKey && onZoomIn) {
+        e.preventDefault();
+        onZoomIn();
+      } else if ((e.key === '-' || e.key === '_') && !e.ctrlKey && !e.metaKey && onZoomOut) {
+        e.preventDefault();
+        onZoomOut();
+      } else if (e.key === '0' && !e.ctrlKey && !e.metaKey && zoomLevel > 1 && onResetZoom) {
+        e.preventDefault();
+        onResetZoom();
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [devices.length, onQuickSwitchCamera]);
+  }, [devices.length, onQuickSwitchCamera, onZoomIn, onZoomOut, onResetZoom, zoomLevel]);
 
   const handleCaptureClick = () => {
     if (isCapturing || !isStreaming) return;
@@ -247,8 +267,46 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           )}
         </div>
 
-        {/* Right: Station Role Badge, Orientation Controls & Flashlight */}
+        {/* Right: Station Role Badge, Zoom, Orientation Controls & Flashlight */}
         <div className="flex items-center space-x-1.5 sm:space-x-2">
+          {/* Zoom Out / Level / Zoom In Controls */}
+          {(onZoomIn || onZoomOut) && (
+            <div className="flex items-center rounded-xl border border-white/20 bg-black/75 backdrop-blur-md overflow-hidden shadow-sm">
+              <button
+                type="button"
+                onClick={onZoomOut}
+                disabled={zoomLevel <= 1}
+                title="Zoom Out (- key or scroll down)"
+                className="px-2 py-1.5 text-slate-200 hover:bg-white/15 disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              >
+                <ZoomOut className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  if (zoomLevel > 1 && onResetZoom) onResetZoom();
+                }}
+                title={zoomLevel > 1 ? 'Click to reset zoom to 1.0x (0 key)' : 'Current camera zoom level'}
+                className={`px-2 py-1.5 text-[11px] font-mono font-bold border-x border-white/15 transition-colors ${
+                  zoomLevel > 1
+                    ? 'bg-amber-500 text-slate-950 hover:bg-amber-400 cursor-pointer'
+                    : 'text-slate-200 cursor-default'
+                }`}
+              >
+                {zoomLevel.toFixed(zoomLevel % 1 === 0 ? 1 : 2).replace(/0$/, '')}×
+              </button>
+              <button
+                type="button"
+                onClick={onZoomIn}
+                disabled={zoomLevel >= 4}
+                title="Zoom In (+ key or scroll up)"
+                className="px-2 py-1.5 text-slate-200 hover:bg-white/15 disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer"
+              >
+                <ZoomIn className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {/* Rotate 90° Button */}
           {onRotate && (
             <button
@@ -337,7 +395,12 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
               <SlidersHorizontal className="w-3.5 h-3.5 text-brand-300" />
               <span className="hidden sm:inline font-sans font-bold">Quality</span>
               <span className="text-slate-300 hidden md:inline">
-                {resolution.width}×{resolution.height} • {Math.round(imageQuality * 100)}%
+                {photoMaxResolution &&
+                captureMode === 'still_photo' &&
+                photoMaxResolution.width * photoMaxResolution.height > resolution.width * resolution.height
+                  ? `${photoMaxResolution.width}×${photoMaxResolution.height} Still`
+                  : `${resolution.width}×${resolution.height}`}{' '}
+                • {Math.round(imageQuality * 100)}%
               </span>
             </button>
           )}
@@ -376,7 +439,16 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       </div>
 
       {/* Video Viewport */}
-      <div className="relative aspect-[4/3] sm:aspect-[16/10] md:aspect-[16/9] w-full flex items-center justify-center bg-black overflow-hidden">
+      <div
+        className="relative aspect-[4/3] sm:aspect-[16/10] md:aspect-[16/9] w-full flex items-center justify-center bg-black overflow-hidden"
+        onWheel={(e) => {
+          if (showQualityPanel || isCameraUnavailable || !onZoomChange) return;
+          if (Math.abs(e.deltaY) < 4) return;
+          e.preventDefault();
+          const step = e.deltaY < 0 ? 0.25 : -0.25;
+          onZoomChange(zoomLevel + step);
+        }}
+      >
         
         <video
           ref={videoRef}
@@ -385,9 +457,9 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           muted
           style={{
             transform: `rotate(${rotation}deg) scale(${
-              rotation === 90 || rotation === 270
+              (rotation === 90 || rotation === 270
                 ? (resolution.width > 0 && resolution.height > 0 ? resolution.height / resolution.width : 9 / 16)
-                : 1
+                : 1) * zoomLevel
             }) scaleX(${flipHorizontal ? -1 : 1}) scaleY(${flipVertical ? -1 : 1})`,
             transformOrigin: 'center center',
             filter:
@@ -440,6 +512,11 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                       Stream: {resolution.width > 0 ? `${resolution.width}×${resolution.height}` : 'Detecting...'}
                       {photoMaxResolution ? ` • Still: ${photoMaxResolution.width}×${photoMaxResolution.height}` : ''}
                     </p>
+                    {lastCaptureInfo && (
+                      <p className="text-[10px] text-emerald-400 font-mono">
+                        Last Shot: {lastCaptureInfo.width}×{lastCaptureInfo.height} ({lastCaptureInfo.usedStillPhoto ? 'Still Pin' : 'Stream'})
+                      </p>
+                    )}
                   </div>
                 </div>
                 <button
@@ -484,7 +561,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                       }
                     }}
                     className="px-2.5 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-bold text-[11px] flex items-center justify-center space-x-1 shadow-md cursor-pointer"
-                    title="Locks Full HD 1920×1080, 100% JPEG, and super-clear book text sharpness"
+                    title="Locks true max native sensor resolution, 100% JPEG, and crisp book text sharpness"
                   >
                     <Sparkles className="w-3.5 h-3.5 shrink-0" />
                     <span>Crystal Clear</span>
@@ -500,30 +577,27 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                       if (onResetHardwareSettings) onResetHardwareSettings();
                     }}
                     className="px-2.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-slate-200 border border-white/15 font-bold text-[11px] cursor-pointer"
-                    title="Keep 1920×1080 Full HD and reset image tuning back to natural raw output"
+                    title="Keep max native sensor resolution and reset image tuning back to natural raw output"
                   >
                     Natural Raw
                   </button>
                 </div>
 
-                {/* Alert if camera stream is not locked to 1920x1080 when Native Max is selected */}
-                {resolution.width > 0 &&
-                  (resolution.width !== NATIVE_MAX_RESOLUTION.width || resolution.height !== NATIVE_MAX_RESOLUTION.height) &&
-                  (resolutionPreset === 'max' ||
-                    (hardwareCapabilities.width?.max && hardwareCapabilities.width.max >= NATIVE_MAX_RESOLUTION.width)) &&
+                {/* Alert if camera is running below its hardware max */}
+                {hardwareCapabilities.width?.max &&
+                  resolution.width > 0 &&
+                  resolution.width < hardwareCapabilities.width.max &&
                   onResolutionPresetChange && (
                     <div className="p-2 rounded-xl bg-amber-500/15 border border-amber-400/40 flex items-center justify-between gap-2 text-[10px] text-amber-200">
                       <span>
-                        {resolutionPreset === 'max'
-                          ? `Stream ${resolution.width}×${resolution.height} (Output locked 1920×1080)`
-                          : `Not at Full HD 1920×1080`}
+                        Running below max ({hardwareCapabilities.width.max}×{hardwareCapabilities.height?.max})
                       </span>
                       <button
                         type="button"
                         onClick={() => onResolutionPresetChange('max')}
                         className="px-2 py-0.5 rounded bg-amber-400 text-slate-950 font-extrabold shrink-0 cursor-pointer"
                       >
-                        Lock 1080p
+                        Use Max
                       </button>
                     </div>
                   )}
@@ -533,17 +607,10 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                   <div className="space-y-1">
                     <label className="text-[11px] font-bold text-slate-200 flex items-center justify-between">
                       <span>Sensor Resolution</span>
-                      {resolutionPreset === 'max' ? (
+                      {hardwareCapabilities.width?.max && hardwareCapabilities.height?.max && (
                         <span className="text-[10px] font-mono text-emerald-400">
-                          Locked: {NATIVE_MAX_RESOLUTION.width}×{NATIVE_MAX_RESOLUTION.height}
+                          Max: {hardwareCapabilities.width.max}×{hardwareCapabilities.height.max}
                         </span>
-                      ) : (
-                        hardwareCapabilities.width?.max &&
-                        hardwareCapabilities.height?.max && (
-                          <span className="text-[10px] font-mono text-emerald-400">
-                            Max: {hardwareCapabilities.width.max}×{hardwareCapabilities.height.max}
-                          </span>
-                        )
                       )}
                     </label>
                     <select
@@ -928,6 +995,51 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                         className="w-full accent-brand-400 cursor-pointer"
                       />
                     </div>
+
+                    {onZoomChange && (
+                      <div className="space-y-1.5 pt-2 border-t border-white/10">
+                        <div className="flex justify-between items-center text-[11px]">
+                          <span className="text-slate-200 font-bold">Camera Zoom</span>
+                          <div className="flex items-center space-x-1.5">
+                            <span className="font-mono text-amber-300 font-bold">{zoomLevel.toFixed(2).replace(/\.?0+$/, '')}×</span>
+                            {zoomLevel > 1 && onResetZoom && (
+                              <button
+                                type="button"
+                                onClick={onResetZoom}
+                                className="text-[10px] font-semibold text-amber-300 hover:text-amber-200 underline cursor-pointer"
+                              >
+                                Reset
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        <input
+                          type="range"
+                          min={1}
+                          max={4}
+                          step={0.1}
+                          value={zoomLevel}
+                          onChange={(e) => onZoomChange(Number(e.target.value))}
+                          className="w-full accent-amber-400 cursor-pointer"
+                        />
+                        <div className="grid grid-cols-4 gap-1">
+                          {[1, 1.5, 2, 3].map((presetZoom) => (
+                            <button
+                              key={presetZoom}
+                              type="button"
+                              onClick={() => onZoomChange(presetZoom)}
+                              className={`py-1 rounded-lg text-[10px] font-bold border transition-colors cursor-pointer ${
+                                Math.abs(zoomLevel - presetZoom) < 0.05
+                                  ? 'bg-amber-500 text-slate-950 border-amber-300'
+                                  : 'bg-white/5 text-slate-300 border-white/15 hover:bg-white/15'
+                              }`}
+                            >
+                              {presetZoom}×
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
