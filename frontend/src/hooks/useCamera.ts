@@ -4,10 +4,12 @@ import {
   CameraResolutionPreset,
   CameraCaptureMode,
   CAMERA_RESOLUTION_PRESETS,
+  NATIVE_MAX_RESOLUTION,
   CameraHardwareCapabilities,
   CameraHardwareSettings,
   CameraImageAdjustments,
   DEFAULT_CAMERA_ADJUSTMENTS,
+  SUPER_CLEAR_CAMERA_ADJUSTMENTS,
   CameraNumericRange
 } from '../types';
 import { calculateSharpnessScore, isImageBlurry, applySharpnessBoost } from '../utils/imageQuality';
@@ -35,11 +37,10 @@ function getResolutionConstraints(
   useExact: boolean = false
 ): { width: { ideal?: number; exact?: number }; height: { ideal?: number; exact?: number } } {
   if (preset === 'max') {
-    // Request an upper-bound 4:3 ideal so Chromium's constraint solver picks the true highest native sensor mode
-    return {
-      width: { ideal: 8192 },
-      height: { ideal: 6144 }
-    };
+    // Native Max (Auto - Highest) always locks to Full HD 1920x1080
+    return useExact
+      ? { width: { exact: NATIVE_MAX_RESOLUTION.width }, height: { exact: NATIVE_MAX_RESOLUTION.height } }
+      : { width: { ideal: NATIVE_MAX_RESOLUTION.width }, height: { ideal: NATIVE_MAX_RESOLUTION.height } };
   }
   const found = CAMERA_RESOLUTION_PRESETS.find((p) => p.id === preset);
   if (found) {
@@ -47,10 +48,9 @@ function getResolutionConstraints(
       ? { width: { exact: found.width }, height: { exact: found.height } }
       : { width: { ideal: found.width }, height: { ideal: found.height } };
   }
-  return {
-    width: { ideal: 8192 },
-    height: { ideal: 6144 }
-  };
+  return useExact
+    ? { width: { exact: NATIVE_MAX_RESOLUTION.width }, height: { exact: NATIVE_MAX_RESOLUTION.height } }
+    : { width: { ideal: NATIVE_MAX_RESOLUTION.width }, height: { ideal: NATIVE_MAX_RESOLUTION.height } };
 }
 
 function extractNumericRange(cap: any): CameraNumericRange | undefined {
@@ -144,10 +144,10 @@ export function useCamera() {
     try {
       const saved = localStorage.getItem('journal_camera_adjustments');
       if (saved) {
-        return { ...DEFAULT_CAMERA_ADJUSTMENTS, ...JSON.parse(saved) };
+        return { ...SUPER_CLEAR_CAMERA_ADJUSTMENTS, ...JSON.parse(saved) };
       }
     } catch (e) {}
-    return { ...DEFAULT_CAMERA_ADJUSTMENTS };
+    return { ...SUPER_CLEAR_CAMERA_ADJUSTMENTS };
   });
 
   // Live Hardware UVC Capabilities & Current Settings
@@ -364,7 +364,11 @@ export function useCamera() {
   }, []);
 
   // Start camera stream with configured resolution preset & hardware capability probing
-  const startCamera = useCallback(async (deviceId?: string, overridePreset?: CameraResolutionPreset) => {
+  const startCamera = useCallback(async (
+    deviceId?: string,
+    overridePreset?: CameraResolutionPreset,
+    skipAutoHwTune: boolean = false
+  ) => {
     const requestId = ++activeRequestId.current;
     setCameraError(null);
     setIsTorchOn(false);
@@ -420,34 +424,38 @@ export function useCamera() {
 
       let videoTrack = stream.getVideoTracks()[0];
 
-      // Inspect capabilities & upgrade to true native max sensor resolution when preset is 'max'
+      // Inspect capabilities & enforce exact 1920x1080 lock when preset is 'max'
       let rawCaps: any = null;
       try {
         rawCaps = (videoTrack as any)?.getCapabilities?.() || null;
       } catch (e) {}
 
-      if (preset === 'max' && videoTrack && rawCaps?.width?.max && rawCaps?.height?.max) {
+      if (preset === 'max' && videoTrack) {
+        const targetW = NATIVE_MAX_RESOLUTION.width;
+        const targetH = NATIVE_MAX_RESOLUTION.height;
         const curSettings = videoTrack.getSettings();
-        const curPixels = (curSettings.width || 0) * (curSettings.height || 0);
-        const maxPixels = rawCaps.width.max * rawCaps.height.max;
+        const canSupportTarget =
+          !rawCaps?.width?.max ||
+          !rawCaps?.height?.max ||
+          (rawCaps.width.max >= targetW && rawCaps.height.max >= targetH);
 
-        if (maxPixels > curPixels) {
-          let upgraded = false;
+        if (canSupportTarget && (curSettings.width !== targetW || curSettings.height !== targetH)) {
+          let locked = false;
           try {
             await videoTrack.applyConstraints({
-              width: { exact: rawCaps.width.max },
-              height: { exact: rawCaps.height.max }
+              width: { exact: targetW },
+              height: { exact: targetH }
             });
             const afterSettings = videoTrack.getSettings();
-            if ((afterSettings.width || 0) * (afterSettings.height || 0) > curPixels) {
-              upgraded = true;
+            if (afterSettings.width === targetW && afterSettings.height === targetH) {
+              locked = true;
             }
-          } catch (upgradeErr) {
-            console.warn('[useCamera] Native max applyConstraints fallback:', upgradeErr);
+          } catch (lockErr) {
+            console.warn('[useCamera] 1920x1080 applyConstraints fallback:', lockErr);
           }
 
-          // Windows UVC/MediaFoundation often keeps the initial pin unless stream is reopened at exact max dimensions
-          if (!upgraded) {
+          // Windows UVC/MediaFoundation often keeps the initial pin unless stream is reopened at exact 1920x1080
+          if (!locked) {
             const devIdToReopen = deviceId || curSettings.deviceId;
             try {
               stream.getTracks().forEach((t) => t.stop());
@@ -457,8 +465,8 @@ export function useCamera() {
                   audio: false,
                   video: {
                     ...(devIdToReopen ? { deviceId: { exact: devIdToReopen } } : {}),
-                    width: { exact: rawCaps.width.max },
-                    height: { exact: rawCaps.height.max }
+                    width: { exact: targetW },
+                    height: { exact: targetH }
                   }
                 });
               } catch (exactReopenErr) {
@@ -466,8 +474,8 @@ export function useCamera() {
                   audio: false,
                   video: {
                     ...(devIdToReopen ? { deviceId: { exact: devIdToReopen } } : {}),
-                    width: { ideal: rawCaps.width.max },
-                    height: { ideal: rawCaps.height.max }
+                    width: { ideal: targetW },
+                    height: { ideal: targetH }
                   }
                 });
               }
@@ -479,13 +487,13 @@ export function useCamera() {
               videoTrack = stream.getVideoTracks()[0];
               rawCaps = (videoTrack as any)?.getCapabilities?.() || rawCaps;
             } catch (reopenErr) {
-              console.warn('[useCamera] Reopen at max resolution failed:', reopenErr);
+              console.warn('[useCamera] Reopen at 1920x1080 failed:', reopenErr);
             }
           }
         }
       }
 
-      // Restore any saved per-device UVC hardware tuning constraints
+      // Restore saved per-device UVC hardware tuning, or apply super-clear defaults for Native Max
       const effectiveDeviceId = deviceId || videoTrack?.getSettings()?.deviceId || '';
       if (effectiveDeviceId && videoTrack) {
         try {
@@ -501,9 +509,30 @@ export function useCamera() {
             if (advConstraints.length > 0) {
               await (videoTrack as any).applyConstraints({ advanced: advConstraints });
             }
+          } else if (!skipAutoHwTune && preset === 'max' && rawCaps) {
+            const crispAdv: Record<string, any>[] = [];
+            if (Array.isArray(rawCaps.focusMode) && rawCaps.focusMode.includes('continuous')) {
+              crispAdv.push({ focusMode: 'continuous' });
+            }
+            if (Array.isArray(rawCaps.exposureMode) && rawCaps.exposureMode.includes('continuous')) {
+              crispAdv.push({ exposureMode: 'continuous' });
+            }
+            if (Array.isArray(rawCaps.whiteBalanceMode) && rawCaps.whiteBalanceMode.includes('continuous')) {
+              crispAdv.push({ whiteBalanceMode: 'continuous' });
+            }
+            const sharpRange = extractNumericRange(rawCaps.sharpness);
+            if (sharpRange && sharpRange.max > sharpRange.min) {
+              const rawTarget = sharpRange.min + (sharpRange.max - sharpRange.min) * 0.7;
+              const stepped = Math.round((rawTarget - sharpRange.min) / sharpRange.step) * sharpRange.step + sharpRange.min;
+              const clamped = Math.min(sharpRange.max, Math.max(sharpRange.min, stepped));
+              crispAdv.push({ sharpness: clamped });
+            }
+            if (crispAdv.length > 0) {
+              await (videoTrack as any).applyConstraints({ advanced: crispAdv });
+            }
           }
         } catch (hwRestoreErr) {
-          console.warn('[useCamera] Could not restore saved UVC hardware settings:', hwRestoreErr);
+          console.warn('[useCamera] Could not apply UVC hardware settings:', hwRestoreErr);
         }
       }
 
@@ -633,7 +662,7 @@ export function useCamera() {
         }
       } catch (e) {}
     }
-    await startCamera(devId);
+    await startCamera(devId, undefined, true);
   }, [startCamera]);
 
   // Switch camera
@@ -741,19 +770,66 @@ export function useCamera() {
     opts: CaptureOptions,
     usedStillPhoto: boolean
   ): CaptureResult | null => {
-    const quality = Math.min(1, Math.max(0.5, opts.quality ?? 0.95));
-    const adj = opts.adjustments || imageAdjustmentsRef.current || DEFAULT_CAMERA_ADJUSTMENTS;
+    const quality = Math.min(1, Math.max(0.5, opts.quality ?? 1));
+    const adj = opts.adjustments || imageAdjustmentsRef.current || SUPER_CLEAR_CAMERA_ADJUSTMENTS;
+    const isNativeMax = resolutionPresetRef.current === 'max';
+
+    // When Native Max (Auto - Highest) is active, guarantee output is always 1920x1080 (or 1080x1920 if rotated 90/270)
+    const outW = isNativeMax ? NATIVE_MAX_RESOLUTION.width : srcWidth;
+    const outH = isNativeMax ? NATIVE_MAX_RESOLUTION.height : srcHeight;
 
     const canvas = document.createElement('canvas');
     const isSwapped = rotation === 90 || rotation === 270;
-    canvas.width = isSwapped ? srcHeight : srcWidth;
-    canvas.height = isSwapped ? srcWidth : srcHeight;
+    canvas.width = isSwapped ? outH : outW;
+    canvas.height = isSwapped ? outW : outH;
 
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) return null;
 
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
+
+    // Compute aspect-preserving source crop rect (zero distortion; zero crop when source is already 16:9)
+    let sx = 0;
+    let sy = 0;
+    let sw = srcWidth;
+    let sh = srcHeight;
+    if (srcWidth !== outW || srcHeight !== outH) {
+      const srcAspect = srcWidth / srcHeight;
+      const dstAspect = outW / outH;
+      if (Math.abs(srcAspect - dstAspect) > 0.01) {
+        if (srcAspect > dstAspect) {
+          sw = Math.round(srcHeight * dstAspect);
+          sx = Math.round((srcWidth - sw) / 2);
+        } else {
+          sh = Math.round(srcWidth / dstAspect);
+          sy = Math.round((srcHeight - sh) / 2);
+        }
+      }
+    }
+
+    // Two-step supersampling if downscaling > 2x (prevents aliasing on high-MP still captures)
+    let drawSource: CanvasImageSource = source;
+    let drawSx = sx;
+    let drawSy = sy;
+    let drawSw = sw;
+    let drawSh = sh;
+    if (sw > outW * 2 && sh > outH * 2) {
+      const midCanvas = document.createElement('canvas');
+      midCanvas.width = outW * 2;
+      midCanvas.height = outH * 2;
+      const midCtx = midCanvas.getContext('2d');
+      if (midCtx) {
+        midCtx.imageSmoothingEnabled = true;
+        midCtx.imageSmoothingQuality = 'high';
+        midCtx.drawImage(source, sx, sy, sw, sh, 0, 0, midCanvas.width, midCanvas.height);
+        drawSource = midCanvas;
+        drawSx = 0;
+        drawSy = 0;
+        drawSw = midCanvas.width;
+        drawSh = midCanvas.height;
+      }
+    }
 
     const hasCssFilter =
       adj.brightness !== 100 || adj.contrast !== 100 || adj.saturation !== 100;
@@ -765,7 +841,7 @@ export function useCamera() {
     ctx.translate(canvas.width / 2, canvas.height / 2);
     ctx.rotate((rotation * Math.PI) / 180);
     ctx.scale(flipHorizontal ? -1 : 1, flipVertical ? -1 : 1);
-    ctx.drawImage(source, -srcWidth / 2, -srcHeight / 2, srcWidth, srcHeight);
+    ctx.drawImage(drawSource, drawSx, drawSy, drawSw, drawSh, -outW / 2, -outH / 2, outW, outH);
     ctx.restore();
     ctx.filter = 'none';
 
@@ -788,7 +864,7 @@ export function useCamera() {
     const sharpnessScore = calculateSharpnessScore(canvas);
     const blurry = isImageBlurry(sharpnessScore);
 
-    // Optional software clarity / unsharp-mask boost for crisp document text
+    // Luminance unsharp-mask clarity boost for super-clear document text and barcodes
     if (adj.sharpness > 0) {
       applySharpnessBoost(canvas, adj.sharpness);
     }
@@ -817,7 +893,7 @@ export function useCamera() {
 
     const opts: CaptureOptions = typeof options === 'number'
       ? { quality: options }
-      : (options || { quality: 0.95 });
+      : (options || { quality: 1 });
 
     const effectiveMode = opts.captureMode || captureModeRef.current || 'still_photo';
 
@@ -831,9 +907,13 @@ export function useCamera() {
 
           const preset = resolutionPresetRef.current;
           const maxPhoto = photoMaxResolutionRef.current;
-          if (preset === 'max' && maxPhoto) {
-            photoSettings.imageWidth = maxPhoto.width;
-            photoSettings.imageHeight = maxPhoto.height;
+          if (preset === 'max') {
+            photoSettings.imageWidth = maxPhoto
+              ? Math.min(NATIVE_MAX_RESOLUTION.width, maxPhoto.width)
+              : NATIVE_MAX_RESOLUTION.width;
+            photoSettings.imageHeight = maxPhoto
+              ? Math.min(NATIVE_MAX_RESOLUTION.height, maxPhoto.height)
+              : NATIVE_MAX_RESOLUTION.height;
           } else {
             const presetObj = CAMERA_RESOLUTION_PRESETS.find((p) => p.id === preset);
             if (presetObj && maxPhoto) {
@@ -871,9 +951,21 @@ export function useCamera() {
             try {
               const streamPixels = (video.videoWidth || 0) * (video.videoHeight || 0);
               const stillPixels = bitmap.width * bitmap.height;
+              const targetAspect = NATIVE_MAX_RESOLUTION.width / NATIVE_MAX_RESOLUTION.height;
+              const stillAspect = bitmap.height > 0 ? bitmap.width / bitmap.height : 0;
+              const isStream1080p =
+                video.videoWidth === NATIVE_MAX_RESOLUTION.width &&
+                video.videoHeight === NATIVE_MAX_RESOLUTION.height;
+              const isStillMatching16x9 = Math.abs(stillAspect - targetAspect) < 0.06;
 
-              // Never allow a lower-resolution UVC still pin to downgrade a higher-resolution live video stream
-              if (bitmap.width >= 20 && bitmap.height >= 20 && stillPixels >= streamPixels) {
+              // For Native Max (1920x1080), only prefer still photo if it preserves 16:9 framing and >= stream resolution
+              const shouldUseStill =
+                bitmap.width >= 20 &&
+                bitmap.height >= 20 &&
+                stillPixels >= streamPixels &&
+                (preset !== 'max' || !isStream1080p || isStillMatching16x9);
+
+              if (shouldUseStill) {
                 const stillResult = renderSourceToCaptureResult(
                   bitmap,
                   bitmap.width,
@@ -884,9 +976,9 @@ export function useCamera() {
                 if (stillResult) {
                   return stillResult;
                 }
-              } else if (stillPixels < streamPixels) {
+              } else {
                 console.info(
-                  `[useCamera] Still photo (${bitmap.width}x${bitmap.height}) is smaller than live stream (${video.videoWidth}x${video.videoHeight}); using higher-res stream frame.`
+                  `[useCamera] Still photo (${bitmap.width}x${bitmap.height}) bypassed in favor of locked 1920x1080 live stream (${video.videoWidth}x${video.videoHeight}).`
                 );
               }
             } finally {

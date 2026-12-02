@@ -264,8 +264,13 @@ export interface CameraResolutionOption {
   description: string;
 }
 
+export const NATIVE_MAX_RESOLUTION = {
+  width: 1920,
+  height: 1080
+} as const;
+
 export const CAMERA_RESOLUTION_PRESETS: CameraResolutionOption[] = [
-  { id: 'max', label: 'Native Max (Auto - Highest)', width: 5104, height: 3828, aspect: 'Auto', description: 'Automatically locks highest sensor resolution' },
+  { id: 'max', label: 'Native Max (Auto - Highest)', width: 1920, height: 1080, aspect: '16:9', description: 'Always locked to Full HD 1920×1080 Super Clear' },
   { id: '19.5mp', label: '19.5MP 4:3 (5104×3828)', width: 5104, height: 3828, aspect: '4:3', description: 'CZUR Ultra HD Full Sensor' },
   { id: '16mp', label: '15.9MP 4:3 (4608×3456)', width: 4608, height: 3456, aspect: '4:3', description: 'CZUR High Detail 4:3' },
   { id: '12mp', label: '12.0MP 4:3 (4000×3000)', width: 4000, height: 3000, aspect: '4:3', description: '4:3 Document 12MP' },
@@ -332,6 +337,13 @@ export const DEFAULT_CAMERA_ADJUSTMENTS: CameraImageAdjustments = {
   contrast: 100,
   saturation: 100,
   sharpness: 0
+};
+
+export const SUPER_CLEAR_CAMERA_ADJUSTMENTS: CameraImageAdjustments = {
+  brightness: 102,
+  contrast: 108,
+  saturation: 102,
+  sharpness: 45
 };
 
 export interface SystemConfig {

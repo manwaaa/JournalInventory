@@ -38,7 +38,7 @@ import { useCamera } from './hooks/useCamera';
 import { useBarcodeScanner } from './hooks/useBarcodeScanner';
 import { useSoundEffects } from './hooks/useSoundEffects';
 import { useS3Sync } from './hooks/useS3Sync';
-import { validateAndCleanBarcode, isJaguarLot, isMatchingBoxNumber } from './utils/barcode';
+import { validateAndCleanBarcode, isJaguarLot, isMatchingBoxNumber, isMatchingLotAndBox, doesBoxUrlMatchLotAndBox } from './utils/barcode';
 
 import { 
   CaptureStep, 
@@ -304,9 +304,10 @@ export function App() {
         const data = await res.json();
         const boxes: BoxSummary[] = data.boxes || [];
         setBoxesList(boxes);
+        const currentLot = lotNumberLiveRef.current;
         const currentBox = boxNumberLiveRef.current;
         if (currentBox) {
-          const matched = boxes.find(b => isMatchingBoxNumber(b.boxNumber, currentBox));
+          const matched = boxes.find(b => isMatchingLotAndBox(b.lotNumber, b.boxNumber, currentLot, currentBox, { allowBothUnassigned: true }));
           if (matched) {
             setActiveBoxSummary(prev => {
               if (matched.isS3FullyVerified && (!prev || !prev.isS3FullyVerified)) {
@@ -392,6 +393,9 @@ export function App() {
         // Reset current capture state in UI to avoid cross-client data contamination
         setActiveIsbn('');
         setIsbnInput('');
+        setLotNumber('');
+        setBoxNumber('');
+        setActiveBoxSummary(null);
         setShots({ 1: null, 2: null, 3: null, 4: null, 5: null, 6: null, 7: null });
         setCurrentStep('SCAN_ISBN');
         setMetadata(null);
@@ -423,6 +427,8 @@ export function App() {
     triggerSyncAll: triggerS3SyncAll,
   } = useS3Sync(5000);
 
+  const lotNumberLiveRef = useRef(lotNumber);
+  lotNumberLiveRef.current = lotNumber;
   const boxNumberLiveRef = useRef(boxNumber);
   boxNumberLiveRef.current = boxNumber;
 
@@ -438,44 +444,95 @@ export function App() {
         const msg = JSON.parse(evt.data);
         if (msg.type === 'BOX_SHOT_SAVED') {
           fetchBoxesList();
+          const currentActiveIsbn = activeIsbnRef.current;
+          const currentLot = lotNumberLiveRef.current;
           const currentBox = boxNumberLiveRef.current;
-          if (currentBox && msg.boxNumber && isMatchingBoxNumber(currentBox, msg.boxNumber) && msg.boxShots) {
+          if (
+            currentActiveIsbn &&
+            currentBox &&
+            msg.boxNumber &&
+            msg.boxShots &&
+            isMatchingLotAndBox(currentLot, currentBox, msg.lotNumber, msg.boxNumber, { allowBothUnassigned: true })
+          ) {
+            const validShot1Url =
+              msg.boxShots.hasBoxShot &&
+              msg.boxShots.boxShotUrl &&
+              doesBoxUrlMatchLotAndBox(msg.boxShots.boxShotUrl, currentLot, currentBox, { allowBothUnassigned: true })
+                ? msg.boxShots.boxShotUrl
+                : null;
+            const validShot2Url =
+              msg.boxShots.hasUnboxShot &&
+              msg.boxShots.unboxShotUrl &&
+              doesBoxUrlMatchLotAndBox(msg.boxShots.unboxShotUrl, currentLot, currentBox, { allowBothUnassigned: true })
+                ? msg.boxShots.unboxShotUrl
+                : null;
+
             setActiveBoxSummary(prev => prev ? {
               ...prev,
-              hasBoxShot: msg.boxShots.hasBoxShot,
-              hasUnboxShot: msg.boxShots.hasUnboxShot,
-              boxShotUrl: msg.boxShots.boxShotUrl,
-              unboxShotUrl: msg.boxShots.unboxShotUrl
+              hasBoxShot: Boolean(validShot1Url),
+              hasUnboxShot: Boolean(validShot2Url),
+              boxShotUrl: validShot1Url,
+              unboxShotUrl: validShot2Url
             } : prev);
+
+            const isBoxStation = stationRoleRef.current === 'box_level';
             setShots(prev => {
               const next = { ...prev };
-              if (msg.boxShots.hasBoxShot && msg.boxShots.boxShotUrl) {
-                next[1] = {
-                  filename: 'shot_1_box_a.jpg',
-                  savedAt: new Date().toISOString(),
-                  type: 'Box A',
-                  scope: 'box_level',
-                  previewDataUrl: `${msg.boxShots.boxShotUrl}?t=${Date.now()}`,
-                  inheritedFromBox: true,
-                  inheritedFromStation: msg.boxShots.boxMeta?.shots?.[1]?.sourceStation || msg.boxShots.boxMeta?.sourceStation || 'Box PC'
-                };
+              let changed = false;
+
+              if (validShot1Url) {
+                const canUpdate1 = isBoxStation || !prev[1] || Boolean(prev[1].inheritedFromBox);
+                const incomingSavedAt1 = msg.boxShots.boxMeta?.shots?.[1]?.savedAt || '';
+                const existingBaseUrl1 = prev[1]?.previewDataUrl?.split('?')[0] || '';
+                const isSame1 = Boolean(
+                  prev[1] &&
+                  existingBaseUrl1 === validShot1Url &&
+                  (!incomingSavedAt1 || prev[1].savedAt === incomingSavedAt1)
+                );
+                if (canUpdate1 && !isSame1) {
+                  next[1] = {
+                    filename: 'shot_1_box_a.jpg',
+                    savedAt: incomingSavedAt1 || new Date().toISOString(),
+                    type: 'Box A',
+                    scope: 'box_level',
+                    previewDataUrl: `${validShot1Url}?t=${Date.now()}`,
+                    inheritedFromBox: !isBoxStation,
+                    inheritedFromStation: msg.boxShots.boxMeta?.shots?.[1]?.sourceStation || msg.boxShots.boxMeta?.sourceStation || 'Box PC'
+                  };
+                  changed = true;
+                }
               } else if (!msg.boxShots.hasBoxShot && next[1]?.inheritedFromBox) {
                 next[1] = null;
+                changed = true;
               }
-              if (msg.boxShots.hasUnboxShot && msg.boxShots.unboxShotUrl) {
-                next[2] = {
-                  filename: 'shot_2_box_b.jpg',
-                  savedAt: new Date().toISOString(),
-                  type: 'Box B',
-                  scope: 'box_level',
-                  previewDataUrl: `${msg.boxShots.unboxShotUrl}?t=${Date.now()}`,
-                  inheritedFromBox: true,
-                  inheritedFromStation: msg.boxShots.boxMeta?.shots?.[2]?.sourceStation || msg.boxShots.boxMeta?.sourceStation || 'Box PC'
-                };
+
+              if (validShot2Url) {
+                const canUpdate2 = isBoxStation || !prev[2] || Boolean(prev[2].inheritedFromBox);
+                const incomingSavedAt2 = msg.boxShots.boxMeta?.shots?.[2]?.savedAt || '';
+                const existingBaseUrl2 = prev[2]?.previewDataUrl?.split('?')[0] || '';
+                const isSame2 = Boolean(
+                  prev[2] &&
+                  existingBaseUrl2 === validShot2Url &&
+                  (!incomingSavedAt2 || prev[2].savedAt === incomingSavedAt2)
+                );
+                if (canUpdate2 && !isSame2) {
+                  next[2] = {
+                    filename: 'shot_2_box_b.jpg',
+                    savedAt: incomingSavedAt2 || new Date().toISOString(),
+                    type: 'Box B',
+                    scope: 'box_level',
+                    previewDataUrl: `${validShot2Url}?t=${Date.now()}`,
+                    inheritedFromBox: !isBoxStation,
+                    inheritedFromStation: msg.boxShots.boxMeta?.shots?.[2]?.sourceStation || msg.boxShots.boxMeta?.sourceStation || 'Box PC'
+                  };
+                  changed = true;
+                }
               } else if (!msg.boxShots.hasUnboxShot && next[2]?.inheritedFromBox) {
                 next[2] = null;
+                changed = true;
               }
-              return next;
+
+              return changed ? next : prev;
             });
           }
         } else if (msg.type === 'PEER_BOXES_SYNCED') {
@@ -557,10 +614,20 @@ export function App() {
     // If the operator typed a Box number (e.g. RB-0005, 0005, 5) or box key, select that box directly
     if (stationRole === 'box_level') {
       const trimmedCode = code.trim();
-      const matchedBox = boxesList.find(b => 
+      let matchedBox = boxesList.find(b => 
         isMatchingBoxNumber(b.boxNumber, trimmedCode) ||
         b.boxKey.toLowerCase() === trimmedCode.toLowerCase()
       );
+      if (!matchedBox && /^\d+$/.test(trimmedCode)) {
+        const targetNum = parseInt(trimmedCode, 10);
+        const numericMatches = boxesList.filter(b => {
+          const m = String(b.boxNumber || '').trim().match(/^(?:rb|ob|box|b)?[\s_-]*0*(\d+)$/i);
+          return m ? parseInt(m[1], 10) === targetNum : false;
+        });
+        if (numericMatches.length === 1) {
+          matchedBox = numericMatches[0];
+        }
+      }
       if (matchedBox) {
         isbnInputRef.current?.blur();
         if (document.activeElement instanceof HTMLElement) {
@@ -618,10 +685,9 @@ export function App() {
     playAudioCue('beep');
 
     // Fast local manifest processable & lot/box resolution (0ms, no redundant network roundtrip)
+    // Do NOT overwrite active session's lotNumber/boxNumber until init-isbn actually starts
     const matchedLot = validation.manifestMatch?.lotNumber || '';
     const matchedBox = validation.manifestMatch?.boxNumber || '';
-    if (matchedLot) setLotNumber(matchedLot);
-    if (matchedBox) setBoxNumber(matchedBox);
 
     if (validation.manifestMatch && validation.manifestMatch.isProcessable === false) {
       const reasonMsg = validation.manifestMatch.reason || 'Journal is marked as Not Processable in the imported manifest.';
@@ -645,8 +711,8 @@ export function App() {
 
       const modalPayload: VerifyJournalModalData = {
         isbn: clean,
-        lotNumber: matchedLot || lotNumber || activeBoxSummary?.lotNumber || '',
-        boxNumber: matchedBox || boxNumber || activeBoxSummary?.boxNumber || '',
+        lotNumber: matchedLot,
+        boxNumber: matchedBox,
         title: m?.title || '',
         publisher: m?.publisher || '',
         order: m?.order || '',
@@ -713,8 +779,8 @@ export function App() {
           partNumber,
           totalParts: totalPartsCount || totalParts,
           targetIdentifier,
-          lotNumber: matchedLot || lotNumber || activeBoxSummary?.lotNumber || '',
-          boxNumber: matchedBox || boxNumber || activeBoxSummary?.boxNumber || ''
+          lotNumber: matchedLot,
+          boxNumber: matchedBox
         })
       });
 
@@ -728,15 +794,14 @@ export function App() {
       setLotNumber(resolvedLot);
       setBoxNumber(resolvedBox);
 
-      // Find or set matching Box Summary
+      // Find or set matching Box Summary strictly by (Lot, Box)
       if (resolvedBox && boxesList.length > 0) {
         const foundBox = boxesList.find(b => 
-          (b.lotNumber || 'Unassigned').toLowerCase() === (resolvedLot || 'Unassigned').toLowerCase() &&
-          isMatchingBoxNumber(b.boxNumber, resolvedBox)
+          isMatchingLotAndBox(b.lotNumber, b.boxNumber, resolvedLot, resolvedBox, { allowBothUnassigned: true })
         );
-        if (foundBox) {
-          setActiveBoxSummary(foundBox);
-        }
+        setActiveBoxSummary(foundBox || null);
+      } else {
+        setActiveBoxSummary(null);
       }
 
       if (data.isProcessable === false) {
@@ -782,14 +847,28 @@ export function App() {
         lookupMetadata(data.baseIsbn || data.isbn);
       }
 
+      const cacheBust = Date.now();
+      const validBoxShot1Url =
+        data.boxShots?.hasBoxShot &&
+        data.boxShots?.boxShotUrl &&
+        doesBoxUrlMatchLotAndBox(data.boxShots.boxShotUrl, resolvedLot, resolvedBox, { allowBothUnassigned: true })
+          ? `${data.boxShots.boxShotUrl}?t=${cacheBust}`
+          : null;
+      const validBoxShot2Url =
+        data.boxShots?.hasUnboxShot &&
+        data.boxShots?.unboxShotUrl &&
+        doesBoxUrlMatchLotAndBox(data.boxShots.unboxShotUrl, resolvedLot, resolvedBox, { allowBothUnassigned: true })
+          ? `${data.boxShots.unboxShotUrl}?t=${cacheBust}`
+          : null;
+
       const newShots: Record<number, ShotInfo | null> = { 1: null, 2: null, 3: null, 4: null, 5: null, 6: null, 7: null };
       for (let s = 1; s <= 7; s++) {
         if (data.existingShots && data.existingShots[s]) {
           const fn = data.existingShots[s];
           const isBoxShotFallback = fn.startsWith('shot_');
-          const previewUrl = isBoxShotFallback && s === 1 && data.boxShots?.boxShotUrl ? data.boxShots.boxShotUrl :
-                             isBoxShotFallback && s === 2 && data.boxShots?.unboxShotUrl ? data.boxShots.unboxShotUrl :
-                             `/proofs/${encodeURIComponent(data.isbn)}/${encodeURIComponent(fn)}?t=${Date.now()}`;
+          const previewUrl = isBoxShotFallback && s === 1 && validBoxShot1Url ? validBoxShot1Url :
+                             isBoxShotFallback && s === 2 && validBoxShot2Url ? validBoxShot2Url :
+                             `/proofs/${encodeURIComponent(data.isbn)}/${encodeURIComponent(fn)}?t=${cacheBust}`;
           newShots[s] = {
             filename: fn,
             savedAt: data.metadata?.shots?.[s]?.savedAt || new Date().toISOString(),
@@ -803,26 +882,26 @@ export function App() {
         }
       }
 
-      // Explicit fallback for box shots 1 and 2
+      // Explicit fallback for box shots 1 and 2 (verified against exact resolvedLot & resolvedBox)
       if (data.boxShots) {
-        if (!newShots[1] && data.boxShots.hasBoxShot && data.boxShots.boxShotUrl) {
+        if (!newShots[1] && validBoxShot1Url) {
           newShots[1] = {
             filename: 'shot_1_box_a.jpg',
-            savedAt: new Date().toISOString(),
+            savedAt: data.boxShots.boxMeta?.shots?.[1]?.savedAt || new Date().toISOString(),
             type: 'Box A',
             scope: 'box_level',
-            previewDataUrl: data.boxShots.boxShotUrl,
+            previewDataUrl: validBoxShot1Url,
             inheritedFromBox: true,
             inheritedFromStation: data.boxShots.boxMeta?.shots?.[1]?.sourceStation || data.boxShots.boxMeta?.sourceStation || 'Box PC'
           };
         }
-        if (!newShots[2] && data.boxShots.hasUnboxShot && data.boxShots.unboxShotUrl) {
+        if (!newShots[2] && validBoxShot2Url) {
           newShots[2] = {
             filename: 'shot_2_box_b.jpg',
-            savedAt: new Date().toISOString(),
+            savedAt: data.boxShots.boxMeta?.shots?.[2]?.savedAt || new Date().toISOString(),
             type: 'Box B',
             scope: 'box_level',
-            previewDataUrl: data.boxShots.unboxShotUrl,
+            previewDataUrl: validBoxShot2Url,
             inheritedFromBox: true,
             inheritedFromStation: data.boxShots.boxMeta?.shots?.[2]?.sourceStation || data.boxShots.boxMeta?.sourceStation || 'Box PC'
           };
@@ -921,13 +1000,26 @@ export function App() {
         throw new Error(data.error || 'Failed to initialize box session');
       }
 
-      setLotNumber(data.lotNumber || targetLot);
-      setBoxNumber(data.boxNumber || targetBox);
+      const resolvedBoxLot = data.lotNumber || targetLot;
+      const resolvedBoxNum = data.boxNumber || targetBox;
+      setLotNumber(resolvedBoxLot);
+      setBoxNumber(resolvedBoxNum);
       setActiveIsbn(data.sampleIsbn || `BOX_${targetBox}`);
       setIsbnInput('');
       setCurrentStep(data.currentStep);
       if (data.shots) {
-        setShots(data.shots);
+        const cb = Date.now();
+        const sanitizedShots: Record<number, ShotInfo | null> = { 1: null, 2: null, 3: null, 4: null, 5: null, 6: null, 7: null };
+        for (const s of [1, 2]) {
+          const info = data.shots[s];
+          if (info?.previewDataUrl && doesBoxUrlMatchLotAndBox(info.previewDataUrl, resolvedBoxLot, resolvedBoxNum, { allowBothUnassigned: true })) {
+            sanitizedShots[s] = {
+              ...info,
+              previewDataUrl: `${info.previewDataUrl.split('?')[0]}?t=${cb}`
+            };
+          }
+        }
+        setShots(sanitizedShots);
       }
       if (data.boxSummary) {
         setActiveBoxSummary(data.boxSummary);
@@ -1221,7 +1313,7 @@ export function App() {
 
     setIsCapturing(true);
     const result = await captureSnapshot({
-      quality: systemConfig?.imageQuality ?? 0.95,
+      quality: systemConfig?.imageQuality ?? 1,
       watermark: watermarkConfig,
       captureMode,
       adjustments: imageAdjustments
@@ -1465,6 +1557,9 @@ export function App() {
     }
     setActiveIsbn('');
     setIsbnInput('');
+    setLotNumber('');
+    setBoxNumber('');
+    setActiveBoxSummary(null);
     setShots({ 1: null, 2: null, 3: null, 4: null, 5: null, 6: null, 7: null });
     setUndoHistory([]);
     setMetadata(null);
@@ -1545,11 +1640,9 @@ export function App() {
     if (document.activeElement instanceof HTMLElement) {
       document.activeElement.blur();
     }
-    if (role === 'box_level') {
-      setLotNumber('');
-      setBoxNumber('');
-      setActiveBoxSummary(null);
-    }
+    setLotNumber('');
+    setBoxNumber('');
+    setActiveBoxSummary(null);
     setShots({ 1: null, 2: null, 3: null, 4: null, 5: null, 6: null, 7: null });
     setUndoHistory([]);
     setMetadata(null);
@@ -2229,7 +2322,7 @@ export function App() {
                   photoMaxResolution={photoMaxResolution}
                   resolutionPreset={resolutionPreset}
                   captureMode={captureMode}
-                  imageQuality={systemConfig?.imageQuality ?? 0.95}
+                  imageQuality={systemConfig?.imageQuality ?? 1}
                   imageAdjustments={imageAdjustments}
                   hardwareCapabilities={hardwareCapabilities}
                   hardwareSettings={hardwareSettings}

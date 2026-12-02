@@ -30,6 +30,20 @@ import {
   CHECKLIST_KEYS,
   FINAL_DISPOSITIONS
 } from './db/inspectionDb.js';
+import {
+  normalizeLotString,
+  isUnassignedLot,
+  isMatchingLotNumber,
+  normalizeBoxString,
+  canonicalizeBoxNumber,
+  stripBoxForIndex,
+  isMatchingBoxNumber,
+  isMatchingLotAndBox,
+  getBoxKey,
+  parseBoxKey,
+  extractBoxKeyFromProofUrl,
+  doesBoxUrlMatchLotAndBox
+} from './utils/boxIdentity.js';
 
 dotenv.config();
 await initInspectionDb();
@@ -451,14 +465,14 @@ let config = {
   storagePath: DEFAULT_CLIENT_PROFILES.Mustang.storagePath,
   autoOpenExplorer: false,
   soundEnabled: true,
-  imageQuality: 0.98,
+  imageQuality: 1,
   cameraResolution: 'max',
   cameraCaptureMode: 'still_photo',
   cameraAdjustments: {
     brightness: 102,
     contrast: 108,
-    saturation: 100,
-    sharpness: 35
+    saturation: 102,
+    sharpness: 45
   },
   watermarkEnabled: true,
   watermarkStation: 'Station-01',
@@ -643,13 +657,6 @@ const manifestIndex = {
   itemCount: -1
 };
 
-function stripBoxForIndex(boxNumber) {
-  if (!boxNumber) return '';
-  const norm = String(boxNumber).trim().toLowerCase().replace(/[^a-z0-9]/g, '');
-  const noRb = norm.replace(/^rb/, '');
-  return noRb.replace(/^0+/, '') || '0';
-}
-
 function addToIndexMap(map, key, item) {
   if (!key) return;
   let arr = map.get(key);
@@ -744,12 +751,11 @@ function getManifestItemsForBox(lotNumber, boxNumber) {
     rebuildManifestIndex();
   }
   const stripped = stripBoxForIndex(boxNumber);
+  if (!stripped) return [];
   const candidates = manifestIndex.byBoxStrip.get(stripped) || [];
   if (candidates.length === 0) return [];
-  const normLot = normalizeLotString(lotNumber);
   return candidates.filter(i =>
-    (normLot === 'unassigned' || normalizeLotString(i.lotNumber) === normLot) &&
-    isMatchingBoxNumber(i.boxNumber, boxNumber)
+    isMatchingLotAndBox(i.lotNumber, i.boxNumber, lotNumber, boxNumber, { allowBothUnassigned: true })
   );
 }
 
@@ -1939,38 +1945,44 @@ app.get('/api/thumbnail/:dir/:file', async (req, res) => {
 });
 
 // Serve saved shots statically with peer proxy/caching fallback
-app.use('/proofs', (req, res, next) => {
-  express.static(config.storagePath)(req, res, async () => {
-    const cleanReqPath = decodeURIComponent(req.path.split('?')[0]).replace(/^[\\\/]/, '');
+app.use('/proofs', async (req, res, next) => {
+  const cleanReqPathEarly = decodeURIComponent(req.path.split('?')[0]).replace(/^[\\\/]/, '');
 
-    // High-priority handler for box-level shots (/proofs/_boxes/:boxKey/:filename) across all storage folders
-    if (cleanReqPath.startsWith('_boxes/') || cleanReqPath.startsWith('_boxes\\')) {
-      const parts = cleanReqPath.split(/[\\\/]/);
-      if (parts.length >= 3) {
-        const boxKey = parts[1];
-        const filename = parts[2];
+  // High-priority handler for box-level shots (/proofs/_boxes/:boxKey/:filename)
+  // Resolved strictly by canonical (lot, box) BEFORE express.static so stale cross-client copies are never served
+  if (cleanReqPathEarly.startsWith('_boxes/') || cleanReqPathEarly.startsWith('_boxes\\')) {
+    const parts = cleanReqPathEarly.split(/[\\\/]/);
+    if (parts.length >= 3) {
+      const boxKey = parts[1];
+      const filename = parts[2];
+      const parsedKey = parseBoxKey(boxKey);
 
-        // 1. Direct match in any candidate _boxes directories
-        const candidateDirs = getAllCandidateBoxesDirs();
-        for (const bDir of candidateDirs) {
-          const directFile = path.join(bDir, boxKey, filename);
-          if (isValidImageFile(directFile)) {
-            return res.sendFile(directFile);
-          }
-        }
-
-        // 2. Lenient lookup via findBoxStorageDir
-        const [lot, ...boxParts] = boxKey.split('__');
-        const box = boxParts.join('__');
-        const foundBoxDir = findBoxStorageDir(lot, box);
+      // 1. Strict lot+box lookup via canonical disk index
+      if (parsedKey) {
+        const foundBoxDir = findBoxStorageDir(parsedKey.lotNumber, parsedKey.boxNumber);
         if (foundBoxDir) {
           const filePath = path.join(foundBoxDir, filename);
           if (isValidImageFile(filePath)) {
+            res.setHeader('Cache-Control', 'no-cache, must-revalidate');
             return res.sendFile(filePath);
           }
         }
       }
+
+      // 2. Exact boxKey directory match across candidate _boxes directories
+      const candidateDirs = getAllCandidateBoxesDirs();
+      for (const bDir of candidateDirs) {
+        const directFile = path.join(bDir, boxKey, filename);
+        if (isValidImageFile(directFile)) {
+          res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+          return res.sendFile(directFile);
+        }
+      }
     }
+  }
+
+  express.static(config.storagePath)(req, res, async () => {
+    const cleanReqPath = decodeURIComponent(req.path.split('?')[0]).replace(/^[\\\/]/, '');
 
     // Fallback for multi-part files stored in base ISBN directory
     const pathParts = cleanReqPath.split(/[\\\/]/);
@@ -2033,13 +2045,25 @@ app.use('/proofs', (req, res, next) => {
             if (buffer.length > 100) {
               // Save to local disk so future requests are instant
               try {
-                const cleanPath = decodeURIComponent(req.path.split('?')[0]);
-                const localFilePath = path.join(config.storagePath, cleanPath);
+                const cleanPath = decodeURIComponent(req.path.split('?')[0]).replace(/^[\\\/]/, '');
+                let baseStorage = config.storagePath;
+                if (cleanPath.startsWith('_boxes/') || cleanPath.startsWith('_boxes\\')) {
+                  const boxParts = cleanPath.split(/[\\\/]/);
+                  const parsedBox = boxParts[1] ? parseBoxKey(boxParts[1]) : null;
+                  if (parsedBox) {
+                    baseStorage = getPreferredClientStorageForLot(parsedBox.lotNumber);
+                  }
+                }
+                const localFilePath = path.join(baseStorage, cleanPath);
                 fs.ensureDirSync(path.dirname(localFilePath));
                 fs.writeFileSync(localFilePath, buffer);
+                if (cleanPath.startsWith('_boxes/') || cleanPath.startsWith('_boxes\\')) {
+                  invalidateBoxesDiskCache();
+                }
               } catch (e) {}
 
               res.set('Content-Type', peerRes.headers.get('content-type') || 'image/jpeg');
+              res.set('Cache-Control', 'no-cache, must-revalidate');
               return res.send(buffer);
             }
           }
@@ -3677,7 +3701,7 @@ app.post('/api/s3/audit-reconcile', async (req, res) => {
 
       const itemLot = meta?.lotNumber || manifestMatch?.lotNumber || '';
       const itemBox = meta?.boxNumber || manifestMatch?.boxNumber || '';
-      if (lotNumber && !isMatchingBoxNumber(itemLot, lotNumber)) continue;
+      if (lotNumber && !isMatchingLotNumber(itemLot, lotNumber)) continue;
       if (boxNumber && !isMatchingBoxNumber(itemBox, boxNumber)) continue;
 
       // Inherit box shots if missing before checking completeness
@@ -4311,7 +4335,7 @@ async function generateJaguarQcExport({ targetLot = 'Lot-159J', scope = 'capture
     if (isMustang) {
       manifestItems = allItems.filter(it => (it.client || '').toLowerCase() === 'mustang' || (it.reason || '').toLowerCase().includes('mustang') || (it.notes || '').toLowerCase().includes('mustang'));
     } else {
-      manifestItems = allItems.filter(it => isMatchingBoxNumber(it.lotNumber || '', cleanTargetLot));
+      manifestItems = allItems.filter(it => isMatchingLotNumber(it.lotNumber || '', cleanTargetLot));
     }
   } catch (mErr) {
     console.warn(`[QC Export] Manifest read warning:`, mErr.message);
@@ -4927,7 +4951,7 @@ app.get('/api/s3/explorer/items', async (req, res) => {
         }
       }
     } else {
-      const manifestItems = (manifestData.items || []).filter(it => isMatchingBoxNumber(it.lotNumber || '', lotNumber));
+      const manifestItems = (manifestData.items || []).filter(it => isMatchingLotNumber(it.lotNumber || '', lotNumber));
       for (const item of manifestItems) {
         manifestMap.set(String(item.isbn).trim(), item);
       }
@@ -5197,7 +5221,7 @@ app.get(['/api/s3/export-delivery-certificate', '/api/s3/export-qc-report'], asy
 
       const lot = meta?.lotNumber || manifestMatch?.lotNumber || '';
       const box = meta?.boxNumber || manifestMatch?.boxNumber || '';
-      if (targetLot && !isMatchingBoxNumber(lot, targetLot)) continue;
+      if (targetLot && !isMatchingLotNumber(lot, targetLot)) continue;
       if (targetBox && !isMatchingBoxNumber(box, targetBox)) continue;
 
       const isVerified = Boolean(meta?.s3Upload?.cloudVerified === true || (meta?.s3Upload?.fileCount >= 7));
@@ -5378,35 +5402,31 @@ app.get('/api/lookup/isbn/:isbn', async (req, res) => {
 // Capture & Storage Endpoints (7 Verification Shots)
 // Box-Level Shared Storage & Inheritance Helpers
 // -------------------------------------------------------------
-function normalizeBoxString(boxNumber) {
-  if (!boxNumber) return '';
-  return String(boxNumber).trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+function parseTimestampMs(isoOrDate) {
+  if (!isoOrDate) return 0;
+  const ms = Date.parse(isoOrDate);
+  return Number.isFinite(ms) ? ms : 0;
 }
 
-// Lenient box equality helper (e.g. "RB-0005", "rb0005", "Box 5", "box0005", "0005", "5" all match)
-function isMatchingBoxNumber(boxA, boxB) {
-  if (!boxA || !boxB) return false;
-  const normA = normalizeBoxString(boxA);
-  const normB = normalizeBoxString(boxB);
-  if (normA === normB) return true;
-  const cleanA = normA.replace(/^(rb|box|b)/, '');
-  const cleanB = normB.replace(/^(rb|box|b)/, '');
-  if (cleanA && cleanB && cleanA === cleanB) return true;
-  const strippedA = cleanA.replace(/^0+/, '') || cleanA;
-  const strippedB = cleanB.replace(/^0+/, '') || cleanB;
-  return strippedA === strippedB;
-}
-
-function normalizeLotString(lotNumber) {
-  if (!lotNumber) return 'unassigned';
-  return String(lotNumber).trim().toLowerCase().replace(/[^a-z0-9]/g, '');
-}
-
-function getBoxKey(lotNumber, boxNumber) {
-  if (!boxNumber) return null;
-  const cleanLot = (lotNumber || 'Unassigned').trim().replace(/[^a-zA-Z0-9_-]/g, '_');
-  const cleanBox = String(boxNumber).trim().replace(/[^a-zA-Z0-9_-]/g, '_');
-  return `${cleanLot}__${cleanBox}`;
+function getBoxDirFreshnessMs(boxDir, boxShots) {
+  let latest = 0;
+  if (boxShots?.boxMeta) {
+    latest = Math.max(
+      latest,
+      parseTimestampMs(boxShots.boxMeta.updatedAt),
+      parseTimestampMs(boxShots.boxMeta.shots?.[1]?.savedAt),
+      parseTimestampMs(boxShots.boxMeta.shots?.[2]?.savedAt)
+    );
+  }
+  try {
+    const s1 = path.join(boxDir, 'shot_1_box_a.jpg');
+    if (fs.existsSync(s1)) latest = Math.max(latest, fs.statSync(s1).mtimeMs);
+  } catch (e) {}
+  try {
+    const s2 = path.join(boxDir, 'shot_2_box_b.jpg');
+    if (fs.existsSync(s2)) latest = Math.max(latest, fs.statSync(s2).mtimeMs);
+  } catch (e) {}
+  return latest;
 }
 
 function dirHasBoxShots(dirPath) {
@@ -5446,18 +5466,16 @@ function getAllCandidateBoxesDirs() {
   return Array.from(dirs).filter(d => Boolean(d) && fs.existsSync(d));
 }
 
-// Helper to scan a _boxes directory for matching folder
+// Helper to scan a _boxes directory for matching folder (strict Lot + Box match)
 function scanBoxesDirForMatch(boxesBaseDir, normLot, boxNumber) {
-  if (!fs.existsSync(boxesBaseDir)) return null;
+  if (!fs.existsSync(boxesBaseDir) || !boxNumber) return null;
   try {
     const entries = fs.readdirSync(boxesBaseDir);
     for (const entry of entries) {
-      const parts = entry.split('__');
-      if (parts.length >= 2) {
-        const entryLotNorm = normalizeLotString(parts[0]);
-        const entryBoxRaw = parts.slice(1).join('__');
-        if (isMatchingBoxNumber(entryBoxRaw, boxNumber) && 
-            (entryLotNorm === normLot || normLot === 'unassigned' || entryLotNorm === 'unassigned')) {
+      const parsed = parseBoxKey(entry);
+      if (parsed) {
+        const entryLotNorm = normalizeLotString(parsed.lotNumber);
+        if (entryLotNorm === normLot && isMatchingBoxNumber(parsed.boxNumber, boxNumber)) {
           const candidate = path.join(boxesBaseDir, entry);
           if (dirHasBoxShots(candidate)) return candidate;
         }
@@ -5478,6 +5496,12 @@ function invalidateBoxesDiskCache() {
   cachedDiskBoxesTimestamp = 0;
 }
 
+function getPreferredClientStorageForLot(lotNumber) {
+  const isJag = isJaguarLot(lotNumber);
+  const targetClient = isJag ? 'Jaguar' : 'Mustang';
+  return config.clientProfiles?.[targetClient]?.storagePath || config.storagePath;
+}
+
 function getCachedDiskBoxesIndex() {
   const now = Date.now();
   if (cachedDiskBoxesIndex && (now - cachedDiskBoxesTimestamp) < DISK_BOXES_CACHE_TTL_MS) {
@@ -5486,7 +5510,25 @@ function getCachedDiskBoxesIndex() {
 
   const byExactKey = new Map();
   const byLotAndStrip = new Map();
-  const byStripOnly = new Map();
+
+  const shouldReplaceRecord = (existing, candidate) => {
+    if (!existing) return true;
+    // Prefer the record stored in the expected client's storage directory
+    const expectedStorage = getPreferredClientStorageForLot(candidate.entryLot);
+    const expectedBoxesDir = expectedStorage ? path.normalize(path.join(expectedStorage, '_boxes')).toLowerCase() : '';
+    const existingIsPreferred = expectedBoxesDir && path.normalize(path.dirname(existing.boxDir)).toLowerCase() === expectedBoxesDir;
+    const candidateIsPreferred = expectedBoxesDir && path.normalize(path.dirname(candidate.boxDir)).toLowerCase() === expectedBoxesDir;
+    if (candidateIsPreferred !== existingIsPreferred) {
+      return candidateIsPreferred;
+    }
+    // Otherwise prefer the record with more shots or newer timestamp
+    const existingCount = (existing.boxShots.hasBoxShot ? 1 : 0) + (existing.boxShots.hasUnboxShot ? 1 : 0);
+    const candidateCount = (candidate.boxShots.hasBoxShot ? 1 : 0) + (candidate.boxShots.hasUnboxShot ? 1 : 0);
+    if (candidateCount !== existingCount) {
+      return candidateCount > existingCount;
+    }
+    return candidate.freshnessMs > existing.freshnessMs;
+  };
 
   const candidateDirs = getAllCandidateBoxesDirs();
   for (const bDir of candidateDirs) {
@@ -5494,25 +5536,30 @@ function getCachedDiskBoxesIndex() {
     try {
       const entries = fs.readdirSync(bDir);
       for (const entry of entries) {
-        if (byExactKey.has(entry)) continue;
-        const parts = entry.split('__');
-        if (parts.length >= 2) {
-          const entryLot = parts[0];
-          const entryBox = parts.slice(1).join('__');
+        const parsed = parseBoxKey(entry);
+        if (parsed) {
+          const entryLot = parsed.lotNumber;
+          const entryBox = parsed.boxNumber;
           const boxDir = path.join(bDir, entry);
           const boxShots = getBoxShotsFromDir(boxDir);
           if (boxShots.hasBoxShot || boxShots.hasUnboxShot) {
-            const record = { entry, entryLot, entryBox, boxDir, boxShots };
-            byExactKey.set(entry, record);
+            const record = {
+              entry,
+              entryLot,
+              entryBox,
+              boxDir,
+              boxShots,
+              freshnessMs: getBoxDirFreshnessMs(boxDir, boxShots)
+            };
+            if (shouldReplaceRecord(byExactKey.get(entry), record)) {
+              byExactKey.set(entry, record);
+            }
             const normLot = normalizeLotString(entryLot);
             const stripBox = stripBoxForIndex(entryBox);
             if (stripBox) {
               const lotStripKey = `${normLot}__${stripBox}`;
-              if (!byLotAndStrip.has(lotStripKey)) {
+              if (shouldReplaceRecord(byLotAndStrip.get(lotStripKey), record)) {
                 byLotAndStrip.set(lotStripKey, record);
-              }
-              if (!byStripOnly.has(stripBox)) {
-                byStripOnly.set(stripBox, record);
               }
             }
           }
@@ -5521,14 +5568,15 @@ function getCachedDiskBoxesIndex() {
     } catch (e) {}
   }
 
-  cachedDiskBoxesIndex = { byExactKey, byLotAndStrip, byStripOnly };
+  cachedDiskBoxesIndex = { byExactKey, byLotAndStrip };
   cachedDiskBoxesTimestamp = now;
   return cachedDiskBoxesIndex;
 }
 
-// Multi-tier resolver to locate the Box storage directory on disk across Lots, clients, and formats (O(1) via cache)
+// Strict Lot + Box resolver to locate the exact Box storage directory on disk (O(1) via cache).
+// NEVER falls back across different lots or to Unassigned for a real lot.
 function findBoxStorageDir(lotNumber, boxNumber) {
-  if (!boxNumber) return null;
+  if (!boxNumber || !canonicalizeBoxNumber(boxNumber)) return null;
   const idx = getCachedDiskBoxesIndex();
   const directKey = getBoxKey(lotNumber, boxNumber);
   if (directKey && idx.byExactKey.has(directKey)) {
@@ -5538,12 +5586,8 @@ function findBoxStorageDir(lotNumber, boxNumber) {
   const stripBox = stripBoxForIndex(boxNumber);
   if (stripBox) {
     const normLot = normalizeLotString(lotNumber);
-    const byLotStrip = idx.byLotAndStrip.get(`${normLot}__${stripBox}`) || idx.byLotAndStrip.get(`unassigned__${stripBox}`);
+    const byLotStrip = idx.byLotAndStrip.get(`${normLot}__${stripBox}`);
     if (byLotStrip) return byLotStrip.boxDir;
-    const byStrip = idx.byStripOnly.get(stripBox);
-    if (byStrip && (normLot === 'unassigned' || normalizeLotString(byStrip.entryLot) === 'unassigned' || normalizeLotString(byStrip.entryLot) === normLot)) {
-      return byStrip.boxDir;
-    }
   }
 
   return null;
@@ -5554,15 +5598,13 @@ function getBoxStorageDir(lotNumber, boxNumber) {
   if (found) return found;
   const key = getBoxKey(lotNumber, boxNumber);
   if (!key) return null;
-  const isJag = isJaguarLot(lotNumber);
-  const targetClient = isJag ? 'Jaguar' : 'Mustang';
-  const clientStorage = config.clientProfiles?.[targetClient]?.storagePath || config.storagePath;
+  const clientStorage = getPreferredClientStorageForLot(lotNumber);
   return path.join(clientStorage, '_boxes', key);
 }
 
 function getBoxShotsFromDir(boxDir) {
   if (!boxDir || !fs.existsSync(boxDir)) {
-    return { hasBoxShot: false, hasUnboxShot: false, hasBoxAShot: false, hasBoxBShot: false, boxShotUrl: null, unboxShotUrl: null, boxMeta: null };
+    return { boxKey: null, hasBoxShot: false, hasUnboxShot: false, hasBoxAShot: false, hasBoxBShot: false, boxShotUrl: null, unboxShotUrl: null, boxMeta: null };
   }
 
   let files = [];
@@ -5591,6 +5633,7 @@ function getBoxShotsFromDir(boxDir) {
 
   const key = path.basename(boxDir);
   return {
+    boxKey: key,
     hasBoxShot,
     hasBoxAShot: hasBoxShot,
     hasUnboxShot,
@@ -5602,8 +5645,8 @@ function getBoxShotsFromDir(boxDir) {
 }
 
 function getBoxShots(lotNumber, boxNumber) {
-  if (!boxNumber) {
-    return { hasBoxShot: false, hasUnboxShot: false, hasBoxAShot: false, hasBoxBShot: false, boxShotUrl: null, unboxShotUrl: null, boxMeta: null };
+  if (!boxNumber || !canonicalizeBoxNumber(boxNumber)) {
+    return { boxKey: null, hasBoxShot: false, hasUnboxShot: false, hasBoxAShot: false, hasBoxBShot: false, boxShotUrl: null, unboxShotUrl: null, boxMeta: null };
   }
   const idx = getCachedDiskBoxesIndex();
   const directKey = getBoxKey(lotNumber, boxNumber);
@@ -5613,17 +5656,13 @@ function getBoxShots(lotNumber, boxNumber) {
   const stripBox = stripBoxForIndex(boxNumber);
   if (stripBox) {
     const normLot = normalizeLotString(lotNumber);
-    const byLotStrip = idx.byLotAndStrip.get(`${normLot}__${stripBox}`) || idx.byLotAndStrip.get(`unassigned__${stripBox}`);
+    const byLotStrip = idx.byLotAndStrip.get(`${normLot}__${stripBox}`);
     if (byLotStrip) return byLotStrip.boxShots;
-    const byStrip = idx.byStripOnly.get(stripBox);
-    if (byStrip && (normLot === 'unassigned' || normalizeLotString(byStrip.entryLot) === 'unassigned' || normalizeLotString(byStrip.entryLot) === normLot)) {
-      return byStrip.boxShots;
-    }
   }
-  return { hasBoxShot: false, hasUnboxShot: false, hasBoxAShot: false, hasBoxBShot: false, boxShotUrl: null, unboxShotUrl: null, boxMeta: null };
+  return { boxKey: null, hasBoxShot: false, hasUnboxShot: false, hasBoxAShot: false, hasBoxBShot: false, boxShotUrl: null, unboxShotUrl: null, boxMeta: null };
 }
 
-async function saveBoxShotToFile(lotNumber, boxNumber, shotNumber, buffer, blurScore, client = null, sourceStation = null) {
+async function saveBoxShotToFile(lotNumber, boxNumber, shotNumber, buffer, blurScore, client = null, sourceStation = null, savedAtOverride = null) {
   if (!buffer || buffer.length < 100) return null;
   const key = getBoxKey(lotNumber, boxNumber);
   if (!key) return null;
@@ -5660,12 +5699,15 @@ async function saveBoxShotToFile(lotNumber, boxNumber, shotNumber, buffer, blurS
   await fs.writeFile(filePath, buffer);
 
   const resolvedSourceStation = (sourceStation && String(sourceStation).trim()) || getLocalStationName();
+  const effectiveSavedAt = (savedAtOverride && parseTimestampMs(savedAtOverride) > 0)
+    ? savedAtOverride
+    : new Date().toISOString();
   const metaPath = path.join(primaryBoxDir, 'box_meta.json');
   let meta = {
-    lotNumber: lotNumber || 'Unassigned',
+    lotNumber: isUnassignedLot(lotNumber) ? 'Unassigned' : String(lotNumber).trim(),
     boxNumber: boxNumber || '',
     sourceStation: resolvedSourceStation,
-    updatedAt: new Date().toISOString(),
+    updatedAt: effectiveSavedAt,
     shots: {}
   };
   if (fs.existsSync(metaPath)) {
@@ -5675,25 +5717,27 @@ async function saveBoxShotToFile(lotNumber, boxNumber, shotNumber, buffer, blurS
     meta._backups = meta._backups || {};
     meta._backups[shotNumber] = { ...meta.shots[shotNumber] };
   }
+  meta.lotNumber = isUnassignedLot(lotNumber) ? 'Unassigned' : String(lotNumber).trim();
+  meta.boxNumber = String(boxNumber || '');
   meta.sourceStation = resolvedSourceStation;
-  meta.updatedAt = new Date().toISOString();
+  meta.updatedAt = effectiveSavedAt;
   meta.shots = meta.shots || {};
   meta.shots[shotNumber] = {
     filename,
-    savedAt: new Date().toISOString(),
+    savedAt: effectiveSavedAt,
     type: SHOT_DEFINITIONS[shotNumber]?.type || (shotNumber === 1 ? 'Box A' : 'Box B'),
     blurScore: blurScore || null,
     sourceStation: resolvedSourceStation
   };
   await fs.writeJson(metaPath, meta, { spaces: 2 });
 
-  // Mirror into active config.storagePath if different
-  if (config.storagePath && config.storagePath !== clientStorage) {
+  // Clean up any stale cross-client mirror copy if config.storagePath differs from clientStorage
+  if (config.storagePath && path.normalize(config.storagePath).toLowerCase() !== path.normalize(clientStorage).toLowerCase()) {
     try {
-      const mirrorBoxDir = path.join(config.storagePath, '_boxes', key);
-      fs.ensureDirSync(mirrorBoxDir);
-      await fs.writeFile(path.join(mirrorBoxDir, filename), buffer);
-      await fs.writeJson(path.join(mirrorBoxDir, 'box_meta.json'), meta, { spaces: 2 });
+      const staleMirrorFile = path.join(config.storagePath, '_boxes', key, filename);
+      if (fs.existsSync(staleMirrorFile)) {
+        await fs.remove(staleMirrorFile).catch(() => {});
+      }
     } catch (e) {}
   }
 
@@ -5704,7 +5748,7 @@ async function saveBoxShotToFile(lotNumber, boxNumber, shotNumber, buffer, blurS
 // Fast single-box parallel peer pull across all Box Source PCs (e.g. PC 1 & PC 2) with per-peer circuit breaker
 async function pullSingleBoxShotsFromPeer(lotNumber, boxNumber) {
   if (!config.peerSyncEnabled) return false;
-  if (!boxNumber) return false;
+  if (!boxNumber || !canonicalizeBoxNumber(boxNumber)) return false;
   const targetPeers = getBoxSourcePeers().filter(addr => isPeerAvailable(addr));
   if (targetPeers.length === 0) return false;
 
@@ -5737,7 +5781,12 @@ async function pullSingleBoxShotsFromPeer(lotNumber, boxNumber) {
         if (!apiData?.boxShots) return false;
 
         let pulledAny = false;
-        if (apiData.boxShots.hasBoxShot && apiData.boxShots.boxShotUrl && !isValidImageFile(path.join(destBoxDir, 'shot_1_box_a.jpg'))) {
+        if (
+          apiData.boxShots.hasBoxShot &&
+          apiData.boxShots.boxShotUrl &&
+          doesBoxUrlMatchLotAndBox(apiData.boxShots.boxShotUrl, lotNumber, boxNumber, { allowBothUnassigned: true }) &&
+          !isValidImageFile(path.join(destBoxDir, 'shot_1_box_a.jpg'))
+        ) {
           const imgRes = await fetch(`http://${peerAddr}${apiData.boxShots.boxShotUrl}`, {
             headers: getLocalHeadersForPeer(),
             signal: AbortSignal.timeout(3500)
@@ -5747,19 +5796,17 @@ async function pullSingleBoxShotsFromPeer(lotNumber, boxNumber) {
             if (buf.length > 1024) {
               fs.ensureDirSync(destBoxDir);
               await fs.writeFile(path.join(destBoxDir, 'shot_1_box_a.jpg'), buf);
-              if (config.storagePath && config.storagePath !== targetStorage) {
-                try {
-                  const mDir = path.join(config.storagePath, '_boxes', peerBoxKey);
-                  fs.ensureDirSync(mDir);
-                  await fs.writeFile(path.join(mDir, 'shot_1_box_a.jpg'), buf);
-                } catch (e) {}
-              }
               pulledAny = true;
             }
           }
         }
 
-        if (apiData.boxShots.hasUnboxShot && apiData.boxShots.unboxShotUrl && !isValidImageFile(path.join(destBoxDir, 'shot_2_box_b.jpg'))) {
+        if (
+          apiData.boxShots.hasUnboxShot &&
+          apiData.boxShots.unboxShotUrl &&
+          doesBoxUrlMatchLotAndBox(apiData.boxShots.unboxShotUrl, lotNumber, boxNumber, { allowBothUnassigned: true }) &&
+          !isValidImageFile(path.join(destBoxDir, 'shot_2_box_b.jpg'))
+        ) {
           const imgRes2 = await fetch(`http://${peerAddr}${apiData.boxShots.unboxShotUrl}`, {
             headers: getLocalHeadersForPeer(),
             signal: AbortSignal.timeout(3500)
@@ -5769,13 +5816,6 @@ async function pullSingleBoxShotsFromPeer(lotNumber, boxNumber) {
             if (buf2.length > 1024) {
               fs.ensureDirSync(destBoxDir);
               await fs.writeFile(path.join(destBoxDir, 'shot_2_box_b.jpg'), buf2);
-              if (config.storagePath && config.storagePath !== targetStorage) {
-                try {
-                  const mDir = path.join(config.storagePath, '_boxes', peerBoxKey);
-                  fs.ensureDirSync(mDir);
-                  await fs.writeFile(path.join(mDir, 'shot_2_box_b.jpg'), buf2);
-                } catch (e) {}
-              }
               pulledAny = true;
             }
           }
@@ -5785,15 +5825,12 @@ async function pullSingleBoxShotsFromPeer(lotNumber, boxNumber) {
           const peerEntry = peerRegistry.get(peerAddr);
           const mergedBoxMeta = {
             ...(apiData.boxShots.boxMeta || {}),
+            lotNumber: isUnassignedLot(lotNumber) ? 'Unassigned' : String(lotNumber).trim(),
+            boxNumber: String(boxNumber),
             sourceStation: apiData.boxShots.boxMeta?.sourceStation || peerEntry?.stationName || peerAddr.split(':')[0]
           };
           try {
             await fs.writeJson(path.join(destBoxDir, 'box_meta.json'), mergedBoxMeta, { spaces: 2 });
-            if (config.storagePath && config.storagePath !== targetStorage) {
-              const mDir = path.join(config.storagePath, '_boxes', peerBoxKey);
-              fs.ensureDirSync(mDir);
-              await fs.writeJson(path.join(mDir, 'box_meta.json'), mergedBoxMeta, { spaces: 2 });
-            }
           } catch (e) {}
           return true;
         }
@@ -5814,20 +5851,40 @@ async function pullSingleBoxShotsFromPeer(lotNumber, boxNumber) {
 
 // Automatically inherit Shot 1 & 2 from local _boxes into an ISBN folder (purely local, 0ms)
 async function applyBoxShotsToIsbn(cleanIsbn, lotNumber, boxNumber, folderPath, forceOverwrite = false) {
-  // If boxNumber is missing, attempt O(1) lookup from manifest
-  if (!boxNumber) {
-    const match = findManifestItem(getBaseIsbn(cleanIsbn)) || findManifestItem(cleanIsbn);
-    if (match && match.boxNumber) {
-      boxNumber = match.boxNumber;
-      if (!lotNumber || lotNumber === 'Unassigned') lotNumber = match.lotNumber;
+  const manifestMatch = findManifestItem(getBaseIsbn(cleanIsbn)) || findManifestItem(cleanIsbn);
+
+  // If boxNumber or lotNumber is missing/unassigned, resolve from manifest
+  if (manifestMatch) {
+    if (!boxNumber && manifestMatch.boxNumber) {
+      boxNumber = manifestMatch.boxNumber;
+    }
+    if (isUnassignedLot(lotNumber) && manifestMatch.lotNumber && !isUnassignedLot(manifestMatch.lotNumber)) {
+      lotNumber = manifestMatch.lotNumber;
     }
   }
 
-  if (!boxNumber || !folderPath) return { inherited1: false, inherited2: false };
+  if (!boxNumber || !canonicalizeBoxNumber(boxNumber) || !folderPath) {
+    return { inherited1: false, inherited2: false };
+  }
+
+  // Strict Accuracy Guard: If manifest defines both Lot and Box for this ISBN, NEVER inherit from a different Lot or Box
+  if (
+    manifestMatch &&
+    manifestMatch.lotNumber && !isUnassignedLot(manifestMatch.lotNumber) &&
+    manifestMatch.boxNumber && canonicalizeBoxNumber(manifestMatch.boxNumber)
+  ) {
+    if (!isMatchingLotAndBox(lotNumber, boxNumber, manifestMatch.lotNumber, manifestMatch.boxNumber)) {
+      console.warn(
+        `[applyBoxShotsToIsbn] Blocked cross-lot/box inheritance for ${cleanIsbn}: requested (${lotNumber}, ${boxNumber}) != manifest (${manifestMatch.lotNumber}, ${manifestMatch.boxNumber})`
+      );
+      return { inherited1: false, inherited2: false };
+    }
+  }
 
   const boxDir = findBoxStorageDir(lotNumber, boxNumber);
   if (!boxDir || !fs.existsSync(boxDir)) return { inherited1: false, inherited2: false };
 
+  const resolvedBoxKey = path.basename(boxDir);
   let inherited1 = false;
   let inherited2 = false;
 
@@ -5848,9 +5905,21 @@ async function applyBoxShotsToIsbn(cleanIsbn, lotNumber, boxNumber, folderPath, 
 
   const existingMeta = readIsbnMetadata(cleanIsbn);
 
+  const isInheritedMismatch1 = Boolean(
+    existingMeta?.shots?.[1]?.inheritedFromBox &&
+    existingMeta?.shots?.[1]?.inheritedBoxKey &&
+    existingMeta.shots[1].inheritedBoxKey !== resolvedBoxKey
+  );
+  const isInheritedMismatch2 = Boolean(
+    existingMeta?.shots?.[2]?.inheritedFromBox &&
+    existingMeta?.shots?.[2]?.inheritedBoxKey &&
+    existingMeta.shots[2].inheritedBoxKey !== resolvedBoxKey
+  );
+
   const shouldCopy1 = sourcePath1 && isValidImageFile(sourcePath1) && (
     !isValidImageFile(targetPath1) ||
     forceOverwrite ||
+    isInheritedMismatch1 ||
     (existingMeta?.shots?.[1]?.inheritedFromBox && fs.statSync(sourcePath1).mtimeMs > fs.statSync(targetPath1).mtimeMs)
   );
 
@@ -5869,6 +5938,7 @@ async function applyBoxShotsToIsbn(cleanIsbn, lotNumber, boxNumber, folderPath, 
   const shouldCopy2 = sourcePath2 && isValidImageFile(sourcePath2) && (
     !isValidImageFile(targetPath2) ||
     forceOverwrite ||
+    isInheritedMismatch2 ||
     (existingMeta?.shots?.[2]?.inheritedFromBox && fs.statSync(sourcePath2).mtimeMs > fs.statSync(targetPath2).mtimeMs)
   );
 
@@ -5902,24 +5972,54 @@ async function applyBoxShotsToIsbn(cleanIsbn, lotNumber, boxNumber, folderPath, 
       shots: {}
     };
     metadata.shots = metadata.shots || {};
-    if (inherited1) {
+    if (shouldCopy1 && inherited1) {
       metadata.shots[1] = {
         filename: targetShot1,
-        savedAt: new Date().toISOString(),
+        savedAt: boxMeta?.shots?.[1]?.savedAt || new Date().toISOString(),
         type: SHOT_DEFINITIONS[1].type,
         scope: SHOT_DEFINITIONS[1].scope,
         inheritedFromBox: true,
-        inheritedFromStation: sourceStation1
+        inheritedFromStation: sourceStation1,
+        inheritedFromLot: lotNumber || 'Unassigned',
+        inheritedFromBoxNumber: String(boxNumber || ''),
+        inheritedBoxKey: resolvedBoxKey
+      };
+    } else if (inherited1 && !metadata.shots[1]) {
+      metadata.shots[1] = {
+        filename: targetShot1,
+        savedAt: boxMeta?.shots?.[1]?.savedAt || new Date().toISOString(),
+        type: SHOT_DEFINITIONS[1].type,
+        scope: SHOT_DEFINITIONS[1].scope,
+        inheritedFromBox: true,
+        inheritedFromStation: sourceStation1,
+        inheritedFromLot: lotNumber || 'Unassigned',
+        inheritedFromBoxNumber: String(boxNumber || ''),
+        inheritedBoxKey: resolvedBoxKey
       };
     }
-    if (inherited2) {
+    if (shouldCopy2 && inherited2) {
       metadata.shots[2] = {
         filename: targetShot2,
-        savedAt: new Date().toISOString(),
+        savedAt: boxMeta?.shots?.[2]?.savedAt || new Date().toISOString(),
         type: SHOT_DEFINITIONS[2].type,
         scope: SHOT_DEFINITIONS[2].scope,
         inheritedFromBox: true,
-        inheritedFromStation: sourceStation2
+        inheritedFromStation: sourceStation2,
+        inheritedFromLot: lotNumber || 'Unassigned',
+        inheritedFromBoxNumber: String(boxNumber || ''),
+        inheritedBoxKey: resolvedBoxKey
+      };
+    } else if (inherited2 && !metadata.shots[2]) {
+      metadata.shots[2] = {
+        filename: targetShot2,
+        savedAt: boxMeta?.shots?.[2]?.savedAt || new Date().toISOString(),
+        type: SHOT_DEFINITIONS[2].type,
+        scope: SHOT_DEFINITIONS[2].scope,
+        inheritedFromBox: true,
+        inheritedFromStation: sourceStation2,
+        inheritedFromLot: lotNumber || 'Unassigned',
+        inheritedFromBoxNumber: String(boxNumber || ''),
+        inheritedBoxKey: resolvedBoxKey
       };
     }
     metadata.updatedAt = new Date().toISOString();
@@ -6151,13 +6251,18 @@ app.post('/api/capture/init-isbn', async (req, res) => {
     const alreadyExists = fs.existsSync(folderPath);
     let metadata = alreadyExists ? readIsbnMetadata(activeIdentifier) : null;
 
-    const resolvedLot = (lotNumber && lotNumber !== 'Unassigned' && lotNumber !== 'Unassigned Lot' && lotNumber !== 'Lot-1')
-      ? lotNumber
-      : (manifestMatch?.lotNumber || metadata?.lotNumber || currentSession.lotNumber || lotNumber || 'Unassigned Lot');
+    // Authoritative Lot & Box resolution: Manifest is ground truth; NEVER inherit currentSession from a different ISBN
+    const isSameActiveIsbn = Boolean(currentSession.activeIsbn && currentSession.activeIsbn === activeIdentifier);
+    const validReqLot = (lotNumber && !isUnassignedLot(lotNumber) && lotNumber !== 'Lot-1') ? lotNumber : '';
+    const validReqBox = (boxNumber && canonicalizeBoxNumber(boxNumber)) ? boxNumber : '';
 
-    const resolvedBox = (boxNumber && boxNumber !== 'Unassigned' && boxNumber !== 'Unassigned Box')
-      ? boxNumber
-      : (manifestMatch?.boxNumber || metadata?.boxNumber || currentSession.boxNumber || boxNumber || '');
+    const resolvedLot = (manifestMatch?.lotNumber && !isUnassignedLot(manifestMatch.lotNumber))
+      ? manifestMatch.lotNumber
+      : (validReqLot || (metadata?.lotNumber && !isUnassignedLot(metadata.lotNumber) ? metadata.lotNumber : '') || (isSameActiveIsbn && !isUnassignedLot(currentSession.lotNumber) ? currentSession.lotNumber : '') || 'Unassigned Lot');
+
+    const resolvedBox = (manifestMatch?.boxNumber && canonicalizeBoxNumber(manifestMatch.boxNumber))
+      ? manifestMatch.boxNumber
+      : (validReqBox || (metadata?.boxNumber && canonicalizeBoxNumber(metadata.boxNumber) ? metadata.boxNumber : '') || (isSameActiveIsbn && canonicalizeBoxNumber(currentSession.boxNumber) ? currentSession.boxNumber : '') || '');
 
     let boxShots = getBoxShots(resolvedLot, resolvedBox);
     if (resolvedBox && (!boxShots.hasBoxShot || !boxShots.hasUnboxShot)) {
@@ -6167,8 +6272,18 @@ app.post('/api/capture/init-isbn', async (req, res) => {
       }
     }
 
-    // Automatically inherit Shot 1 (Box) & Shot 2 (Unbox) if captured for this Box (e.g. by PC 1)
-    const { inherited1, inherited2 } = await applyBoxShotsToIsbn(activeIdentifier, resolvedLot, resolvedBox, folderPath);
+    // Detect if previously-inherited shots came from a mismatched Lot or Box and force-heal them
+    const prevShot1Lot = metadata?.shots?.[1]?.inheritedFromLot || metadata?.lotNumber || '';
+    const prevShot1Box = metadata?.shots?.[1]?.inheritedFromBoxNumber || metadata?.boxNumber || '';
+    const prevShot2Lot = metadata?.shots?.[2]?.inheritedFromLot || metadata?.lotNumber || '';
+    const prevShot2Box = metadata?.shots?.[2]?.inheritedFromBoxNumber || metadata?.boxNumber || '';
+    const prevInheritedMismatch = Boolean(
+      (metadata?.shots?.[1]?.inheritedFromBox && resolvedBox && !isMatchingLotAndBox(prevShot1Lot, prevShot1Box, resolvedLot, resolvedBox, { allowBothUnassigned: true })) ||
+      (metadata?.shots?.[2]?.inheritedFromBox && resolvedBox && !isMatchingLotAndBox(prevShot2Lot, prevShot2Box, resolvedLot, resolvedBox, { allowBothUnassigned: true }))
+    );
+
+    // Automatically inherit Shot 1 (Box) & Shot 2 (Unbox) if captured for this exact (Lot, Box) (e.g. by PC 1)
+    const { inherited1, inherited2 } = await applyBoxShotsToIsbn(activeIdentifier, resolvedLot, resolvedBox, folderPath, prevInheritedMismatch);
     if (inherited1 || inherited2) {
       metadata = readIsbnMetadata(activeIdentifier);
     }
@@ -6215,12 +6330,18 @@ app.post('/api/capture/init-isbn', async (req, res) => {
 
     let metadataModified = false;
 
-    // Self-healing: only remove inherited shots if the file is corrupt/empty (< 1KB) or belongs to a mismatched box
+    // Self-healing: remove inherited shots if the file is corrupt/empty (< 1KB) or belongs to a mismatched Lot or Box
     if (!boxShots.hasBoxShot && metadata?.shots?.[1]?.inheritedFromBox) {
       const shot1Target = path.join(folderPath, getShotFilename(1, activeIdentifier));
       const isCorruptOrEmpty = !fs.existsSync(shot1Target) || fs.statSync(shot1Target).size < 1024;
-      const isMismatchedBox = Boolean(metadata.boxNumber && resolvedBox && !isMatchingBoxNumber(metadata.boxNumber, resolvedBox));
-      if (isCorruptOrEmpty || isMismatchedBox) {
+      const recordedLot1 = metadata.shots[1].inheritedFromLot || metadata.lotNumber || '';
+      const recordedBox1 = metadata.shots[1].inheritedFromBoxNumber || metadata.boxNumber || '';
+      const isMismatchedLotOrBox = Boolean(
+        resolvedBox &&
+        ((recordedBox1 && !isMatchingBoxNumber(recordedBox1, resolvedBox)) ||
+         (recordedLot1 && !isUnassignedLot(recordedLot1) && !isUnassignedLot(resolvedLot) && !isMatchingLotNumber(recordedLot1, resolvedLot)))
+      );
+      if (isCorruptOrEmpty || isMismatchedLotOrBox) {
         if (fs.existsSync(shot1Target)) {
           try { fs.removeSync(shot1Target); } catch (e) {}
         }
@@ -6233,8 +6354,14 @@ app.post('/api/capture/init-isbn', async (req, res) => {
     if (!boxShots.hasUnboxShot && metadata?.shots?.[2]?.inheritedFromBox) {
       const shot2Target = path.join(folderPath, getShotFilename(2, activeIdentifier));
       const isCorruptOrEmpty = !fs.existsSync(shot2Target) || fs.statSync(shot2Target).size < 1024;
-      const isMismatchedBox = Boolean(metadata.boxNumber && resolvedBox && !isMatchingBoxNumber(metadata.boxNumber, resolvedBox));
-      if (isCorruptOrEmpty || isMismatchedBox) {
+      const recordedLot2 = metadata.shots[2].inheritedFromLot || metadata.lotNumber || '';
+      const recordedBox2 = metadata.shots[2].inheritedFromBoxNumber || metadata.boxNumber || '';
+      const isMismatchedLotOrBox = Boolean(
+        resolvedBox &&
+        ((recordedBox2 && !isMatchingBoxNumber(recordedBox2, resolvedBox)) ||
+         (recordedLot2 && !isUnassignedLot(recordedLot2) && !isUnassignedLot(resolvedLot) && !isMatchingLotNumber(recordedLot2, resolvedLot)))
+      );
+      if (isCorruptOrEmpty || isMismatchedLotOrBox) {
         if (fs.existsSync(shot2Target)) {
           try { fs.removeSync(shot2Target); } catch (e) {}
         }
@@ -6580,15 +6707,19 @@ app.post('/api/capture/save-shot', async (req, res) => {
     const buffer = Buffer.from(cleanBase64, 'base64');
     await fs.writeFile(filePath, buffer);
 
-    // Universal manifest lookup for lot & box
+    // Universal manifest lookup for lot & box (manifest is authoritative; never bleed from a different active ISBN)
     const manifestMatchForShot = findManifestItem(baseIsbnOnly) || findManifestItem(cleanIsbn) || findManifestItem(isbn);
-    const resolvedLot = (lotNumber && lotNumber !== 'Unassigned' && lotNumber !== 'Unassigned Lot' && lotNumber !== 'Lot-1')
-      ? lotNumber
-      : (manifestMatchForShot?.lotNumber || currentSession.lotNumber || lotNumber || 'Unassigned Lot');
+    const isSameSessionIsbn = Boolean(currentSession.activeIsbn && currentSession.activeIsbn === cleanIsbn);
+    const validShotLot = (lotNumber && !isUnassignedLot(lotNumber) && lotNumber !== 'Lot-1') ? lotNumber : '';
+    const validShotBox = (boxNumber && canonicalizeBoxNumber(boxNumber)) ? boxNumber : '';
 
-    const resolvedBox = (boxNumber && boxNumber !== 'Unassigned' && boxNumber !== 'Unassigned Box')
-      ? boxNumber
-      : (manifestMatchForShot?.boxNumber || currentSession.boxNumber || boxNumber || '');
+    const resolvedLot = (manifestMatchForShot?.lotNumber && !isUnassignedLot(manifestMatchForShot.lotNumber))
+      ? manifestMatchForShot.lotNumber
+      : (validShotLot || (isSameSessionIsbn && !isUnassignedLot(currentSession.lotNumber) ? currentSession.lotNumber : '') || 'Unassigned Lot');
+
+    const resolvedBox = (manifestMatchForShot?.boxNumber && canonicalizeBoxNumber(manifestMatchForShot.boxNumber))
+      ? manifestMatchForShot.boxNumber
+      : (validShotBox || (isSameSessionIsbn && canonicalizeBoxNumber(currentSession.boxNumber) ? currentSession.boxNumber : '') || '');
 
     let metadata = readIsbnMetadata(cleanIsbn) || {
       identifier: cleanIsbn,
@@ -6666,12 +6797,14 @@ app.post('/api/capture/save-shot', async (req, res) => {
     currentSession.currentStep = nextStep;
 
     // If Shot 1 (Box) or Shot 2 (Unbox), save to box-level storage immediately before broadcasting
+    const boxSavedAt = newShotInfo.savedAt;
     if ((sNum === 1 || sNum === 2) && resolvedBox) {
       const shotClient = req.body.client || (isJaguarLot(resolvedLot) ? 'Jaguar' : 'Mustang');
-      await saveBoxShotToFile(resolvedLot, resolvedBox, sNum, buffer, blurScore, shotClient, getLocalStationName());
+      await saveBoxShotToFile(resolvedLot, resolvedBox, sNum, buffer, blurScore, shotClient, getLocalStationName(), boxSavedAt);
     }
 
     const boxShotsData = (resolvedBox) ? getBoxShots(resolvedLot, resolvedBox) : null;
+    const resolvedBoxKey = (resolvedBox) ? getBoxKey(resolvedLot, resolvedBox) : null;
 
     broadcastSession('SHOT_SAVED', {
       isbn: cleanIsbn,
@@ -6683,6 +6816,7 @@ app.post('/api/capture/save-shot', async (req, res) => {
       session: currentSession,
       lotNumber: resolvedLot,
       boxNumber: resolvedBox,
+      boxKey: resolvedBoxKey,
       boxShots: boxShotsData
     });
 
@@ -6707,6 +6841,7 @@ app.post('/api/capture/save-shot', async (req, res) => {
       broadcastSession('BOX_SHOT_SAVED', {
         lotNumber: resolvedLot,
         boxNumber: resolvedBox,
+        boxKey: resolvedBoxKey,
         shotNumber: sNum,
         boxShots: boxShotsData,
         session: currentSession
@@ -6725,7 +6860,8 @@ app.post('/api/capture/save-shot', async (req, res) => {
                 imageBase64,
                 blurScore,
                 client: reqClientForBox,
-                sourceStation: getLocalStationName()
+                sourceStation: getLocalStationName(),
+                savedAt: boxSavedAt
               });
             }
             const matchingItems = getManifestItemsForBox(resolvedLot, resolvedBox);
@@ -7181,13 +7317,15 @@ app.post('/api/boxes/save-shot', async (req, res) => {
     const buffer = Buffer.from(cleanBase64, 'base64');
     const targetClient = client || (isJaguarLot(lotNumber) ? 'Jaguar' : 'Mustang');
     const sourceStation = getLocalStationName();
+    const boxSavedAt = new Date().toISOString();
 
-    const filename = await saveBoxShotToFile(lotNumber, boxNumber, sNum, buffer, blurScore, targetClient, sourceStation);
+    const filename = await saveBoxShotToFile(lotNumber, boxNumber, sNum, buffer, blurScore, targetClient, sourceStation, boxSavedAt);
     const boxShots = getBoxShots(lotNumber, boxNumber);
 
     broadcastSession('BOX_SHOT_SAVED', {
       lotNumber,
       boxNumber,
+      boxKey: getBoxKey(lotNumber, boxNumber),
       shotNumber: sNum,
       boxShots
     });
@@ -7203,7 +7341,8 @@ app.post('/api/boxes/save-shot', async (req, res) => {
             imageBase64,
             blurScore,
             client: targetClient,
-            sourceStation
+            sourceStation,
+            savedAt: boxSavedAt
           });
         }
         const matchingItems = getManifestItemsForBox(lotNumber, boxNumber);
@@ -7263,21 +7402,33 @@ async function syncAllBoxShotsFromPeer() {
           const peerEntry = peerRegistry.get(peerAddr);
           let syncedCount = 0;
           for (const b of peerBoxes) {
+            if (!b.boxNumber || !canonicalizeBoxNumber(b.boxNumber)) continue;
+            const canonicalKey = getBoxKey(b.lotNumber, b.boxNumber);
+            if (!canonicalKey) continue;
+
             const isJag = isJaguarLot(b.lotNumber);
             const targetClient = isJag ? 'Jaguar' : 'Mustang';
             const targetStorage = config.clientProfiles?.[targetClient]?.storagePath || config.storagePath;
-            const boxDir = path.join(targetStorage, '_boxes', b.boxKey);
+            const boxDir = path.join(targetStorage, '_boxes', canonicalKey);
             const metaPath = path.join(boxDir, 'box_meta.json');
             let localMeta = null;
             try { if (fs.existsSync(metaPath)) localMeta = fs.readJsonSync(metaPath); } catch (e) {}
 
             let boxUpdated = false;
+            let updatedShot1Meta = null;
+            let updatedShot2Meta = null;
 
-            if (b.hasBoxShot && b.boxShotUrl) {
+            if (
+              b.hasBoxShot &&
+              b.boxShotUrl &&
+              doesBoxUrlMatchLotAndBox(b.boxShotUrl, b.lotNumber, b.boxNumber, { allowBothUnassigned: true })
+            ) {
               const shot1Target = path.join(boxDir, 'shot_1_box_a.jpg');
               const peerSavedAt = b.boxMeta?.shots?.[1]?.savedAt;
               const localSavedAt = localMeta?.shots?.[1]?.savedAt;
-              const isNewer = Boolean(peerSavedAt && localSavedAt && peerSavedAt > localSavedAt);
+              const peerMs = parseTimestampMs(peerSavedAt);
+              const localMs = parseTimestampMs(localSavedAt);
+              const isNewer = Boolean(peerMs > 0 && localMs > 0 && peerMs > localMs + 1000);
               if (!isValidImageFile(shot1Target) || isNewer) {
                 const s1Res = await fetch(`http://${peerAddr}${b.boxShotUrl}`, {
                   headers: getLocalHeadersForPeer(),
@@ -7288,13 +7439,12 @@ async function syncAllBoxShotsFromPeer() {
                   const bBuf1 = Buffer.from(await s1Res.arrayBuffer());
                   if (bBuf1.length > 1024) {
                     await fs.writeFile(shot1Target, bBuf1);
-                    if (config.storagePath && config.storagePath !== targetStorage) {
-                      try {
-                        const mDir = path.join(config.storagePath, '_boxes', b.boxKey);
-                        fs.ensureDirSync(mDir);
-                        await fs.writeFile(path.join(mDir, 'shot_1_box_a.jpg'), bBuf1);
-                      } catch (e) {}
-                    }
+                    updatedShot1Meta = b.boxMeta?.shots?.[1] || {
+                      filename: 'shot_1_box_a.jpg',
+                      savedAt: peerSavedAt || new Date().toISOString(),
+                      type: 'Box A',
+                      sourceStation: b.boxMeta?.sourceStation || peerEntry?.stationName || peerAddr.split(':')[0]
+                    };
                     syncedCount++;
                     boxUpdated = true;
                   }
@@ -7302,11 +7452,17 @@ async function syncAllBoxShotsFromPeer() {
               }
             }
 
-            if (b.hasUnboxShot && b.unboxShotUrl) {
+            if (
+              b.hasUnboxShot &&
+              b.unboxShotUrl &&
+              doesBoxUrlMatchLotAndBox(b.unboxShotUrl, b.lotNumber, b.boxNumber, { allowBothUnassigned: true })
+            ) {
               const shot2Target = path.join(boxDir, 'shot_2_box_b.jpg');
               const peerSavedAt = b.boxMeta?.shots?.[2]?.savedAt;
               const localSavedAt = localMeta?.shots?.[2]?.savedAt;
-              const isNewer = Boolean(peerSavedAt && localSavedAt && peerSavedAt > localSavedAt);
+              const peerMs = parseTimestampMs(peerSavedAt);
+              const localMs = parseTimestampMs(localSavedAt);
+              const isNewer = Boolean(peerMs > 0 && localMs > 0 && peerMs > localMs + 1000);
               if (!isValidImageFile(shot2Target) || isNewer) {
                 const s2Res = await fetch(`http://${peerAddr}${b.unboxShotUrl}`, {
                   headers: getLocalHeadersForPeer(),
@@ -7317,13 +7473,12 @@ async function syncAllBoxShotsFromPeer() {
                   const bBuf2 = Buffer.from(await s2Res.arrayBuffer());
                   if (bBuf2.length > 1024) {
                     await fs.writeFile(shot2Target, bBuf2);
-                    if (config.storagePath && config.storagePath !== targetStorage) {
-                      try {
-                        const mDir = path.join(config.storagePath, '_boxes', b.boxKey);
-                        fs.ensureDirSync(mDir);
-                        await fs.writeFile(path.join(mDir, 'shot_2_box_b.jpg'), bBuf2);
-                      } catch (e) {}
-                    }
+                    updatedShot2Meta = b.boxMeta?.shots?.[2] || {
+                      filename: 'shot_2_box_b.jpg',
+                      savedAt: peerSavedAt || new Date().toISOString(),
+                      type: 'Box B',
+                      sourceStation: b.boxMeta?.sourceStation || peerEntry?.stationName || peerAddr.split(':')[0]
+                    };
                     syncedCount++;
                     boxUpdated = true;
                   }
@@ -7331,16 +7486,20 @@ async function syncAllBoxShotsFromPeer() {
               }
             }
 
-            // If local box shots were updated, update box_meta.json, notify UI, and propagate to local journals in this box
+            // If local box shots were updated, update box_meta.json, notify UI, and propagate to local journals in this exact (Lot, Box)
             if (boxUpdated) {
+              const mergedShots = { ...(localMeta?.shots || {}), ...(b.boxMeta?.shots || {}) };
+              if (updatedShot1Meta) mergedShots[1] = updatedShot1Meta;
+              if (updatedShot2Meta) mergedShots[2] = updatedShot2Meta;
               const mergedMeta = {
+                ...(localMeta || {}),
                 ...(b.boxMeta || {}),
-                sourceStation: b.boxMeta?.sourceStation || peerEntry?.stationName || peerAddr.split(':')[0]
+                lotNumber: isUnassignedLot(b.lotNumber) ? 'Unassigned' : String(b.lotNumber).trim(),
+                boxNumber: String(b.boxNumber),
+                sourceStation: b.boxMeta?.sourceStation || peerEntry?.stationName || peerAddr.split(':')[0],
+                shots: mergedShots
               };
               try { await fs.writeJson(metaPath, mergedMeta, { spaces: 2 }); } catch (e) {}
-              if (config.storagePath && config.storagePath !== targetStorage) {
-                try { await fs.writeJson(path.join(config.storagePath, '_boxes', b.boxKey, 'box_meta.json'), mergedMeta, { spaces: 2 }); } catch (e) {}
-              }
               invalidateBoxesDiskCache();
               const matchingItems = getManifestItemsForBox(b.lotNumber, b.boxNumber);
               for (const item of matchingItems) {
@@ -7354,6 +7513,7 @@ async function syncAllBoxShotsFromPeer() {
               broadcastSession('BOX_SHOT_SAVED', {
                 lotNumber: b.lotNumber,
                 boxNumber: b.boxNumber,
+                boxKey: canonicalKey,
                 boxShots: updatedBoxShots
               });
             }
@@ -7458,6 +7618,7 @@ app.post('/api/boxes/undo-shot', async (req, res) => {
     broadcastSession('BOX_SHOT_SAVED', {
       lotNumber,
       boxNumber,
+      boxKey: key,
       shotNumber: sNum,
       wasRetake,
       boxShots
@@ -7975,7 +8136,7 @@ app.all('/api/sync/pull-boxes', async (req, res) => {
 
 app.post('/api/sync/receive-box-shot', async (req, res) => {
   try {
-    const { lotNumber, boxNumber, shotNumber, imageBase64, blurScore, client, sourceStation } = req.body;
+    const { lotNumber, boxNumber, shotNumber, imageBase64, blurScore, client, sourceStation, savedAt } = req.body;
     const sNum = parseInt(shotNumber, 10);
     if (!boxNumber || !imageBase64 || (sNum !== 1 && sNum !== 2)) {
       return res.status(400).json({ error: 'Valid boxNumber and shotNumber required' });
@@ -7987,17 +8148,21 @@ app.post('/api/sync/receive-box-shot', async (req, res) => {
       (sourceStation && String(sourceStation).trim()) ||
       (typeof req.headers['x-peer-station'] === 'string' && req.headers['x-peer-station'].trim()) ||
       'Box Station';
-    await saveBoxShotToFile(lotNumber, boxNumber, sNum, buffer, blurScore, targetClient, resolvedSourceStation);
+    await saveBoxShotToFile(lotNumber, boxNumber, sNum, buffer, blurScore, targetClient, resolvedSourceStation, savedAt || null);
     const boxShots = getBoxShots(lotNumber, boxNumber);
+    const boxKey = getBoxKey(lotNumber, boxNumber);
 
-    // If current session on this PC is working on this box, update live session state too
-    if (currentSession.boxNumber && isMatchingBoxNumber(currentSession.boxNumber, boxNumber)) {
+    // If current session on this PC is working on this EXACT (Lot, Box), update live session state too
+    if (
+      currentSession.boxNumber &&
+      isMatchingLotAndBox(currentSession.lotNumber, currentSession.boxNumber, lotNumber, boxNumber)
+    ) {
       const shotUrl = sNum === 1 ? boxShots.boxShotUrl : boxShots.unboxShotUrl;
       if (shotUrl) {
         currentSession.shots = currentSession.shots || {};
         currentSession.shots[sNum] = {
           filename: sNum === 1 ? 'shot_1_box_a.jpg' : 'shot_2_box_b.jpg',
-          savedAt: new Date().toISOString(),
+          savedAt: savedAt || new Date().toISOString(),
           type: SHOT_DEFINITIONS[sNum].type,
           scope: SHOT_DEFINITIONS[sNum].scope,
           previewDataUrl: shotUrl,
@@ -8009,6 +8174,7 @@ app.post('/api/sync/receive-box-shot', async (req, res) => {
     broadcastSession('BOX_SHOT_SAVED', {
       lotNumber,
       boxNumber,
+      boxKey,
       shotNumber: sNum,
       boxShots
     });
@@ -9062,7 +9228,7 @@ app.get('/api/inspections/queue', async (req, res) => {
       if (isMustang) {
         return (it.client || '').toLowerCase() === 'mustang' || (it.reason || '').toLowerCase().includes('mustang');
       }
-      return isMatchingBoxNumber(it.lotNumber || '', lotNumber);
+      return isMatchingLotNumber(it.lotNumber || '', lotNumber);
     });
     const manifestByIsbn = new Map();
     for (const m of manifestItems) {

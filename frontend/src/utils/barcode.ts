@@ -31,6 +31,36 @@ export function isJaguarLot(lotNumber?: string, project?: string, client?: strin
 }
 
 /**
+ * Normalizes a lot number for strict comparison.
+ * Empty / "Unassigned" / "Unassigned Lot" all normalize to "unassigned".
+ */
+export function normalizeLotString(lotNumber?: string): string {
+  if (!lotNumber) return 'unassigned';
+  const norm = String(lotNumber).trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (!norm || norm === 'unassigned' || norm === 'unassignedlot') {
+    return 'unassigned';
+  }
+  return norm;
+}
+
+export function isUnassignedLot(lotNumber?: string): boolean {
+  return normalizeLotString(lotNumber) === 'unassigned';
+}
+
+export function isMatchingLotNumber(
+  lotA?: string,
+  lotB?: string,
+  options: { allowBothUnassigned?: boolean } = {}
+): boolean {
+  const normA = normalizeLotString(lotA);
+  const normB = normalizeLotString(lotB);
+  if (normA === 'unassigned' || normB === 'unassigned') {
+    return Boolean(options.allowBothUnassigned && normA === 'unassigned' && normB === 'unassigned');
+  }
+  return normA === normB;
+}
+
+/**
  * Normalizes a box number by removing non-alphanumeric characters and converting to lowercase.
  */
 export function normalizeBoxString(boxNumber?: string): string {
@@ -39,20 +69,97 @@ export function normalizeBoxString(boxNumber?: string): string {
 }
 
 /**
- * Compares two box numbers with lenient matching:
- * - "RB-0005" == "rb0005" == "Box 5" == "0005" == "5" == "RB5"
+ * Canonicalizes a box number while preserving structural distinctions:
+ * - Fractions: "1/211", "01/211", "1_211" -> "frac:1/211" (never collides with "12/11")
+ * - Plain numbers / "Box N": "5", "0005", "Box 5" -> "num:5"
+ * - Prefixed codes: "RB-0008", "rb0008" -> "rb:8"; "OB-0008" -> "ob:8"
+ * - Empty / Unassigned -> ""
+ */
+export function canonicalizeBoxNumber(boxNumber?: string): string {
+  if (boxNumber === null || boxNumber === undefined) return '';
+  const raw = String(boxNumber).trim().toLowerCase();
+  if (!raw) return '';
+  const collapsed = raw.replace(/[^a-z0-9]/g, '');
+  if (!collapsed || collapsed === 'unassigned' || collapsed === 'unassignedbox') {
+    return '';
+  }
+
+  const fracMatch = raw.match(/^(?:box[\s_-]*)?(\d+)\s*[/_]\s*(\d+)$/i);
+  if (fracMatch) {
+    return `frac:${parseInt(fracMatch[1], 10)}/${parseInt(fracMatch[2], 10)}`;
+  }
+
+  const plainNumMatch = raw.match(/^(?:box[\s_-]*)?(\d+)$/i);
+  if (plainNumMatch) {
+    return `num:${parseInt(plainNumMatch[1], 10)}`;
+  }
+
+  const prefixNumMatch = raw.match(/^([a-z]+)[\s_-]*(\d+)$/i);
+  if (prefixNumMatch) {
+    const prefix = prefixNumMatch[1].toLowerCase();
+    const num = parseInt(prefixNumMatch[2], 10);
+    if (prefix === 'box') {
+      return `num:${num}`;
+    }
+    return `${prefix}:${num}`;
+  }
+
+  const structured = raw
+    .replace(/[^a-z0-9/_-]+/g, '')
+    .replace(/[/_-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return structured ? `raw:${structured}` : '';
+}
+
+/**
+ * Compares two box numbers using strict canonical equality.
+ * Prevents cross-prefix ("RB-0008" vs "OB-0008" vs "8"), fraction ("1/211" vs "12/11"),
+ * and empty-string ("Box" vs "RB") collisions.
  */
 export function isMatchingBoxNumber(boxA?: string, boxB?: string): boolean {
-  if (!boxA || !boxB) return false;
-  const normA = normalizeBoxString(boxA);
-  const normB = normalizeBoxString(boxB);
-  if (normA === normB) return true;
-  const cleanA = normA.replace(/^(rb|box|b)/, '');
-  const cleanB = normB.replace(/^(rb|box|b)/, '');
-  if (cleanA && cleanB && cleanA === cleanB) return true;
-  const strippedA = cleanA.replace(/^0+/, '') || cleanA;
-  const strippedB = cleanB.replace(/^0+/, '') || cleanB;
-  return strippedA === strippedB;
+  const canonA = canonicalizeBoxNumber(boxA);
+  const canonB = canonicalizeBoxNumber(boxB);
+  if (!canonA || !canonB) return false;
+  return canonA === canonB;
+}
+
+/**
+ * Strict combined Lot + Box equality.
+ * NEVER matches across different lots or between an assigned lot and Unassigned.
+ */
+export function isMatchingLotAndBox(
+  lotA?: string,
+  boxA?: string,
+  lotB?: string,
+  boxB?: string,
+  options: { allowBothUnassigned?: boolean } = {}
+): boolean {
+  if (!isMatchingBoxNumber(boxA, boxB)) return false;
+  return isMatchingLotNumber(lotA, lotB, options);
+}
+
+/**
+ * Verifies that a `/proofs/_boxes/<boxKey>/<file>` URL belongs to the exact (lotNumber, boxNumber).
+ */
+export function doesBoxUrlMatchLotAndBox(
+  url?: string | null,
+  lotNumber?: string,
+  boxNumber?: string,
+  options: { allowBothUnassigned?: boolean } = {}
+): boolean {
+  if (!url || typeof url !== 'string') return false;
+  const cleanUrl = url.split('?')[0];
+  const m = cleanUrl.match(/\/proofs\/_boxes\/([^/\\]+)\/[^/\\]+$/i);
+  if (!m) return false;
+  let boxKey = m[1];
+  try {
+    boxKey = decodeURIComponent(boxKey);
+  } catch (e) {}
+  const sepIdx = boxKey.indexOf('__');
+  if (sepIdx <= 0 || sepIdx >= boxKey.length - 2) return false;
+  const urlLot = boxKey.slice(0, sepIdx);
+  const urlBox = boxKey.slice(sepIdx + 2);
+  return isMatchingLotAndBox(urlLot, urlBox, lotNumber, boxNumber, options);
 }
 
 interface ManifestIndex {

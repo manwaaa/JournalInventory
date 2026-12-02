@@ -76,8 +76,9 @@ export function isImageBlurry(sharpnessScore: number, threshold: number = 28): b
 }
 
 /**
- * Applies a subtle 3x3 unsharp-mask clarity filter directly onto a canvas.
- * Useful for making small journal text and barcodes crisp on document cameras.
+ * Applies a 3x3 Gaussian Luminance Unsharp-Mask clarity filter directly onto a canvas.
+ * Sharpens text, barcodes, and book details evenly in all directions (including diagonals)
+ * while preserving clean color channels (no chroma noise speckles) and clamping halos.
  * @param canvas Target canvas containing the captured photo
  * @param amount Clarity strength from 0 to 100 (0 = no-op)
  */
@@ -90,59 +91,70 @@ export function applySharpnessBoost(canvas: HTMLCanvasElement, amount: number): 
   const h = canvas.height;
   if (w < 3 || h < 3) return;
 
-  // Map 0..100 slider to a controlled sharpening weight (0..1.35) to keep text crisp without heavy halos
-  const mix = Math.min(1.35, Math.max(0, amount / 100) * 1.35);
-  const mixFixed = Math.round(mix * 256);
+  const normalized = Math.min(1, Math.max(0, amount / 100));
+  // Fixed-point strength (0..2.1x) tuned for crisp document/book text without harsh ringing
+  const strengthFixed = Math.round(normalized * 2.1 * 256);
+  // Subtle noise-coring threshold prevents amplifying flat-paper sensor grain
+  const coringThreshold = 2;
+  // Clamp per-pixel luminance delta to eliminate white/black halo ringing around bold text
+  const maxDelta = Math.round(28 + normalized * 34);
+
   const imgData = ctx.getImageData(0, 0, w, h);
   const src = imgData.data;
-  const out = new Uint8ClampedArray(src.length);
+  const pixelCount = w * h;
 
-  const rowStride = w * 4;
-  // Copy top & bottom border rows untouched
-  out.set(src.subarray(0, rowStride), 0);
-  out.set(src.subarray((h - 1) * rowStride), (h - 1) * rowStride);
+  // 1. Precompute integer luminance buffer (Rec. 601: 0.299R + 0.587G + 0.114B)
+  const luma = new Uint8Array(pixelCount);
+  for (let p = 0, i = 0; p < pixelCount; p++, i += 4) {
+    luma[p] = (77 * src[i] + 150 * src[i + 1] + 29 * src[i + 2] + 128) >> 8;
+  }
 
+  // 2. Apply isotropic 3x3 Gaussian unsharp mask to luminance and add delta equally to RGB
   for (let y = 1; y < h - 1; y++) {
-    const row = y * rowStride;
-    // Copy left & right edge pixels untouched
-    out[row] = src[row];
-    out[row + 1] = src[row + 1];
-    out[row + 2] = src[row + 2];
-    out[row + 3] = src[row + 3];
-
-    const rightEdge = row + (w - 1) * 4;
-    out[rightEdge] = src[rightEdge];
-    out[rightEdge + 1] = src[rightEdge + 1];
-    out[rightEdge + 2] = src[rightEdge + 2];
-    out[rightEdge + 3] = src[rightEdge + 3];
+    const rowOffset = y * w;
+    const prevRow = rowOffset - w;
+    const nextRow = rowOffset + w;
 
     for (let x = 1; x < w - 1; x++) {
-      const idx = row + x * 4;
-      const top = idx - rowStride;
-      const bot = idx + rowStride;
-      const left = idx - 4;
-      const right = idx + 4;
+      const p = rowOffset + x;
+      const pPrev = prevRow + x;
+      const pNext = nextRow + x;
 
-      const rC = src[idx];
-      const rAvg = (src[top] + src[bot] + src[left] + src[right]) >> 2;
-      const rVal = rC + ((mixFixed * (rC - rAvg)) >> 8);
-      out[idx] = rVal < 0 ? 0 : rVal > 255 ? 255 : rVal;
+      const center = luma[p];
+      const blur =
+        (luma[pPrev - 1] +
+          (luma[pPrev] << 1) +
+          luma[pPrev + 1] +
+          (luma[p - 1] << 1) +
+          (center << 2) +
+          (luma[p + 1] << 1) +
+          luma[pNext - 1] +
+          (luma[pNext] << 1) +
+          luma[pNext + 1] +
+          8) >>
+        4;
 
-      const gC = src[idx + 1];
-      const gAvg = (src[top + 1] + src[bot + 1] + src[left + 1] + src[right + 1]) >> 2;
-      const gVal = gC + ((mixFixed * (gC - gAvg)) >> 8);
-      out[idx + 1] = gVal < 0 ? 0 : gVal > 255 ? 255 : gVal;
+      const diff = center - blur;
+      if (diff >= -coringThreshold && diff <= coringThreshold) {
+        continue;
+      }
 
-      const bC = src[idx + 2];
-      const bAvg = (src[top + 2] + src[bot + 2] + src[left + 2] + src[right + 2]) >> 2;
-      const bVal = bC + ((mixFixed * (bC - bAvg)) >> 8);
-      out[idx + 2] = bVal < 0 ? 0 : bVal > 255 ? 255 : bVal;
+      const effectiveDiff = diff > 0 ? diff - coringThreshold : diff + coringThreshold;
+      let delta = (strengthFixed * effectiveDiff) >> 8;
+      if (delta > maxDelta) delta = maxDelta;
+      else if (delta < -maxDelta) delta = -maxDelta;
 
-      out[idx + 3] = src[idx + 3];
+      const idx = p << 2;
+      const r = src[idx] + delta;
+      const g = src[idx + 1] + delta;
+      const b = src[idx + 2] + delta;
+
+      src[idx] = r < 0 ? 0 : r > 255 ? 255 : r;
+      src[idx + 1] = g < 0 ? 0 : g > 255 ? 255 : g;
+      src[idx + 2] = b < 0 ? 0 : b > 255 ? 255 : b;
     }
   }
 
-  imgData.data.set(out);
   ctx.putImageData(imgData, 0, 0);
 }
 

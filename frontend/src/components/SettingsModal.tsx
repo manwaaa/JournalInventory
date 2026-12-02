@@ -74,7 +74,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     storagePath: 'C:\\Journal_Proofs',
     autoOpenExplorer: false,
     soundEnabled: true,
-    imageQuality: 0.95,
+    imageQuality: 1,
     cameraResolution: 'max',
     cameraCaptureMode: 'still_photo',
     enforceManifest: false,
@@ -769,8 +769,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="flex items-center justify-between text-[11px] mb-1">
                   <span className="font-bold text-slate-700">Saved JPEG Compression Quality</span>
                   <span className="font-mono font-extrabold text-brand-700">
-                    {Math.round((config.imageQuality ?? 0.95) * 100)}%
-                    {(config.imageQuality ?? 0.95) >= 0.99 ? ' (Maximum)' : (config.imageQuality ?? 0.95) >= 0.94 ? ' (Recommended)' : ''}
+                    {Math.round((config.imageQuality ?? 1) * 100)}%
+                    {(config.imageQuality ?? 1) >= 0.99 ? ' (Maximum)' : (config.imageQuality ?? 1) >= 0.94 ? ' (Recommended)' : ''}
                   </span>
                 </div>
                 <input
@@ -778,7 +778,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   min={70}
                   max={100}
                   step={1}
-                  value={Math.round((config.imageQuality ?? 0.95) * 100)}
+                  value={Math.round((config.imageQuality ?? 1) * 100)}
                   onChange={(e) => setConfig({ ...config, imageQuality: Number(e.target.value) / 100 })}
                   className="w-full accent-brand-600 cursor-pointer"
                 />

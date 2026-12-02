@@ -8,10 +8,11 @@ import {
   CameraResolutionPreset,
   CameraCaptureMode,
   CAMERA_RESOLUTION_PRESETS,
+  NATIVE_MAX_RESOLUTION,
   CameraHardwareCapabilities,
   CameraHardwareSettings,
   CameraImageAdjustments,
-  DEFAULT_CAMERA_ADJUSTMENTS
+  SUPER_CLEAR_CAMERA_ADJUSTMENTS
 } from '../types';
 
 interface CameraViewfinderProps {
@@ -107,8 +108,8 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   photoMaxResolution = null,
   resolutionPreset = 'max',
   captureMode = 'still_photo',
-  imageQuality = 0.95,
-  imageAdjustments = DEFAULT_CAMERA_ADJUSTMENTS,
+  imageQuality = 1,
+  imageAdjustments = SUPER_CLEAR_CAMERA_ADJUSTMENTS,
   hardwareCapabilities = {},
   hardwareSettings = {},
   onResolutionPresetChange,
@@ -458,13 +459,13 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                     onClick={async () => {
                       if (onResolutionPresetChange) onResolutionPresetChange('max');
                       if (onCaptureModeChange) onCaptureModeChange('still_photo');
-                      if (onImageQualityChange) onImageQualityChange(0.98);
+                      if (onImageQualityChange) onImageQualityChange(1);
                       if (onImageAdjustmentsChange) {
                         onImageAdjustmentsChange({
                           brightness: 102,
-                          contrast: 110,
-                          saturation: 100,
-                          sharpness: 45
+                          contrast: 108,
+                          saturation: 102,
+                          sharpness: 50
                         });
                       }
                       if (onApplyHardwareSetting) {
@@ -481,7 +482,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                       }
                     }}
                     className="px-2.5 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-bold text-[11px] flex items-center justify-center space-x-1 shadow-md cursor-pointer"
-                    title="Locks max sensor resolution, 98% JPEG, and crisp book text sharpness"
+                    title="Locks Full HD 1920×1080, 100% JPEG, and super-clear book text sharpness"
                   >
                     <Sparkles className="w-3.5 h-3.5 shrink-0" />
                     <span>Crystal Clear</span>
@@ -492,32 +493,35 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                     onClick={() => {
                       if (onResolutionPresetChange) onResolutionPresetChange('max');
                       if (onCaptureModeChange) onCaptureModeChange('still_photo');
-                      if (onImageQualityChange) onImageQualityChange(0.95);
+                      if (onImageQualityChange) onImageQualityChange(1);
                       if (onResetImageAdjustments) onResetImageAdjustments();
                       if (onResetHardwareSettings) onResetHardwareSettings();
                     }}
                     className="px-2.5 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-slate-200 border border-white/15 font-bold text-[11px] cursor-pointer"
-                    title="Reset camera tuning back to natural raw output"
+                    title="Keep 1920×1080 Full HD and reset image tuning back to natural raw output"
                   >
                     Natural Raw
                   </button>
                 </div>
 
-                {/* Alert if camera is running below its hardware max */}
-                {hardwareCapabilities.width?.max &&
-                  resolution.width > 0 &&
-                  resolution.width < hardwareCapabilities.width.max &&
+                {/* Alert if camera stream is not locked to 1920x1080 when Native Max is selected */}
+                {resolution.width > 0 &&
+                  (resolution.width !== NATIVE_MAX_RESOLUTION.width || resolution.height !== NATIVE_MAX_RESOLUTION.height) &&
+                  (resolutionPreset === 'max' ||
+                    (hardwareCapabilities.width?.max && hardwareCapabilities.width.max >= NATIVE_MAX_RESOLUTION.width)) &&
                   onResolutionPresetChange && (
                     <div className="p-2 rounded-xl bg-amber-500/15 border border-amber-400/40 flex items-center justify-between gap-2 text-[10px] text-amber-200">
                       <span>
-                        Running below max ({hardwareCapabilities.width.max}×{hardwareCapabilities.height?.max})
+                        {resolutionPreset === 'max'
+                          ? `Stream ${resolution.width}×${resolution.height} (Output locked 1920×1080)`
+                          : `Not at Full HD 1920×1080`}
                       </span>
                       <button
                         type="button"
                         onClick={() => onResolutionPresetChange('max')}
                         className="px-2 py-0.5 rounded bg-amber-400 text-slate-950 font-extrabold shrink-0 cursor-pointer"
                       >
-                        Use Max
+                        Lock 1080p
                       </button>
                     </div>
                   )}
@@ -527,10 +531,17 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                   <div className="space-y-1">
                     <label className="text-[11px] font-bold text-slate-200 flex items-center justify-between">
                       <span>Sensor Resolution</span>
-                      {hardwareCapabilities.width?.max && hardwareCapabilities.height?.max && (
+                      {resolutionPreset === 'max' ? (
                         <span className="text-[10px] font-mono text-emerald-400">
-                          Max: {hardwareCapabilities.width.max}×{hardwareCapabilities.height.max}
+                          Locked: {NATIVE_MAX_RESOLUTION.width}×{NATIVE_MAX_RESOLUTION.height}
                         </span>
+                      ) : (
+                        hardwareCapabilities.width?.max &&
+                        hardwareCapabilities.height?.max && (
+                          <span className="text-[10px] font-mono text-emerald-400">
+                            Max: {hardwareCapabilities.width.max}×{hardwareCapabilities.height.max}
+                          </span>
+                        )
                       )}
                     </label>
                     <select
