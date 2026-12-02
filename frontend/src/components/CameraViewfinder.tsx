@@ -52,6 +52,7 @@ interface CameraViewfinderProps {
   onToggleFlipV?: () => void;
   onResetOrientation?: () => void;
   onEnsureStream?: () => void;
+  onRetryCamera?: () => void;
   photoMaxResolution?: { width: number; height: number } | null;
   resolutionPreset?: CameraResolutionPreset;
   captureMode?: CameraCaptureMode;
@@ -105,6 +106,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   onToggleFlipV,
   onResetOrientation,
   onEnsureStream,
+  onRetryCamera,
   photoMaxResolution = null,
   resolutionPreset = 'max',
   captureMode = 'still_photo',
@@ -183,7 +185,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     }`}>
       
       {/* Top Floating Controls Bar */}
-      <div className="absolute top-3 left-3 right-3 z-20 flex flex-wrap items-center justify-between gap-2 pointer-events-auto">
+      <div className="absolute top-3 left-3 right-3 z-30 flex flex-wrap items-center justify-between gap-2 pointer-events-auto">
         
         {/* Left: Camera Selector & Dual Camera Quick Switch */}
         <div className="flex items-center space-x-1.5 sm:space-x-2">
@@ -425,7 +427,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
 
           return (
             <div
-              className="absolute top-14 right-3 bottom-3 w-72 sm:w-80 bg-slate-950/92 backdrop-blur-md border border-white/20 rounded-2xl shadow-2xl z-30 flex flex-col text-white overflow-hidden animate-fade-in"
+              className="absolute top-14 right-3 bottom-3 w-72 sm:w-80 bg-slate-950/92 backdrop-blur-md border border-white/20 rounded-2xl shadow-2xl z-40 flex flex-col text-white overflow-hidden animate-fade-in"
               onClick={(e) => e.stopPropagation()}
             >
               {/* Panel Header */}
@@ -934,12 +936,12 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         })()}
 
         {triggerFlash && (
-          <div className="absolute inset-0 bg-white z-30 animate-shutter-flash pointer-events-none" />
+          <div className="absolute inset-0 bg-white z-50 animate-shutter-flash pointer-events-none" />
         )}
 
         {/* Camera Unavailable Overlay */}
         {isCameraUnavailable ? (
-          <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center z-30 bg-slate-950/95 backdrop-blur-md animate-fade-in">
+          <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center z-20 bg-slate-950/95 backdrop-blur-md animate-fade-in">
             <div className="max-w-md bg-gradient-to-b from-red-950/90 to-slate-950/90 border border-red-500/50 rounded-2xl p-6 text-red-200 shadow-2xl shadow-red-950/50 space-y-3">
               <div className="w-12 h-12 rounded-2xl bg-red-500/20 text-red-400 border border-red-500/30 flex items-center justify-center mx-auto shadow-inner">
                 <CameraOff className="w-6 h-6" />
@@ -948,18 +950,47 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                 <h4 className="font-extrabold text-base text-white tracking-wide">Camera Unavailable</h4>
                 <p className="text-xs text-red-300 mt-1.5 leading-relaxed">{errorMessage}</p>
               </div>
-              <div className="pt-1.5">
+              {devices.length > 0 && (
+                <div className="pt-1">
+                  <select
+                    value={selectedDeviceId}
+                    onChange={(e) => onSwitchCamera(e.target.value)}
+                    className="w-full bg-slate-900/90 text-white text-xs rounded-xl px-3 py-2 border border-white/20 outline-none focus:ring-2 focus:ring-brand-500 cursor-pointer"
+                    title="Select a different camera"
+                  >
+                    {devices.map((d, idx) => (
+                      <option key={d.deviceId || idx} value={d.deviceId} className="bg-slate-900 text-white">
+                        {getCameraLabel(d)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              <div className="pt-1.5 flex flex-wrap items-center justify-center gap-2">
                 <button
                   type="button"
                   onClick={() => {
-                    if (onEnsureStream) onEnsureStream();
-                    onSwitchCamera(selectedDeviceId);
+                    if (onRetryCamera) {
+                      onRetryCamera();
+                    } else {
+                      if (onEnsureStream) onEnsureStream();
+                      onSwitchCamera(selectedDeviceId);
+                    }
                   }}
                   className="inline-flex items-center space-x-2 px-5 py-2.5 bg-red-600 hover:bg-red-500 text-white font-bold text-xs rounded-xl shadow-lg shadow-red-600/30 transition-all active:scale-95 cursor-pointer"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
                   <span>Retry Camera Stream</span>
                 </button>
+                {onResolutionPresetChange && resolutionPreset !== '1080p' && (
+                  <button
+                    type="button"
+                    onClick={() => onResolutionPresetChange('1080p')}
+                    className="inline-flex items-center space-x-1.5 px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-100 border border-white/20 font-bold text-xs rounded-xl transition-all active:scale-95 cursor-pointer"
+                  >
+                    <span>Try Safe 1080p</span>
+                  </button>
+                )}
               </div>
             </div>
           </div>

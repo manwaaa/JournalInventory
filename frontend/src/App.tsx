@@ -245,7 +245,9 @@ export function App() {
     autoSwitchForStep,
     toggleTorch,
     switchCamera,
-    captureSnapshot
+    retryCamera,
+    captureSnapshot,
+    ensureStreamPlaying
   } = useCamera();
 
   const configSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -2319,6 +2321,8 @@ export function App() {
                   onToggleFlipH={toggleFlipHorizontal}
                   onToggleFlipV={toggleFlipVertical}
                   onResetOrientation={resetOrientation}
+                  onEnsureStream={ensureStreamPlaying}
+                  onRetryCamera={retryCamera}
                   photoMaxResolution={photoMaxResolution}
                   resolutionPreset={resolutionPreset}
                   captureMode={captureMode}

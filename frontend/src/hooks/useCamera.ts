@@ -121,6 +121,9 @@ export function useCamera() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const activeRequestId = useRef<number>(0);
+  const isStartingCameraRef = useRef<boolean>(false);
+  const skipNextSelectedEffectRef = useRef<boolean>(false);
+  const failedMaxUpgradeDevicesRef = useRef<Set<string>>(new Set());
 
   const [devices, setDevices] = useState<CameraDevice[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>(() => {
@@ -289,10 +292,10 @@ export function useCamera() {
   }, []);
 
   // Load available video devices
-  const updateDeviceList = useCallback(async () => {
+  const updateDeviceList = useCallback(async (activeStreamDeviceId?: string): Promise<CameraDevice[]> => {
     try {
       if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
-        return;
+        return [];
       }
       const allDevices = await navigator.mediaDevices.enumerateDevices();
       const videoDevs = allDevices
@@ -304,30 +307,45 @@ export function useCamera() {
 
       setDevices(videoDevs);
 
-      if (videoDevs.length > 0) {
+      // Only persist real non-empty deviceIds (before permission is granted, browsers return empty deviceId)
+      const usableDevs = videoDevs.filter((d) => Boolean(d.deviceId));
+      if (usableDevs.length > 0) {
         const curBox = boxCameraDeviceIdRef.current;
         const curBook = bookCameraDeviceIdRef.current;
         const curSelected = selectedDeviceIdRef.current;
 
         // Auto-assign default box camera (Cam 1) and book camera (Cam 2) if not already set
-        if (!curBox || !videoDevs.some(d => d.deviceId === curBox)) {
-          setBoxCameraDeviceId(videoDevs[0].deviceId);
+        if (!curBox || !usableDevs.some(d => d.deviceId === curBox)) {
+          setBoxCameraDeviceId(usableDevs[0].deviceId);
         }
-        if (videoDevs.length > 1) {
-          if (!curBook || !videoDevs.some(d => d.deviceId === curBook)) {
-            setBookCameraDeviceId(videoDevs[1].deviceId);
+        if (usableDevs.length > 1) {
+          if (!curBook || !usableDevs.some(d => d.deviceId === curBook)) {
+            setBookCameraDeviceId(usableDevs[1].deviceId);
           }
-        } else if (!curBook) {
-          setBookCameraDeviceId(videoDevs[0].deviceId);
+        } else if (!curBook || !usableDevs.some(d => d.deviceId === curBook)) {
+          setBookCameraDeviceId(usableDevs[0].deviceId);
         }
 
-        if (!curSelected || !videoDevs.some(d => d.deviceId === curSelected)) {
-          setSelectedDeviceId(videoDevs[0].deviceId);
-          localStorage.setItem('journal_active_camera_id', videoDevs[0].deviceId);
+        // Prefer the actual live stream's deviceId if provided so we don't needlessly reopen the camera
+        const preferredId =
+          activeStreamDeviceId && usableDevs.some((d) => d.deviceId === activeStreamDeviceId)
+            ? activeStreamDeviceId
+            : usableDevs[0].deviceId;
+
+        if (!curSelected || !usableDevs.some(d => d.deviceId === curSelected)) {
+          if (activeStreamDeviceId && preferredId === activeStreamDeviceId) {
+            skipNextSelectedEffectRef.current = true;
+          }
+          setSelectedDeviceId(preferredId);
+          selectedDeviceIdRef.current = preferredId;
+          localStorage.setItem('journal_active_camera_id', preferredId);
         }
       }
+
+      return videoDevs;
     } catch (err: any) {
       console.error('Error enumerating cameras:', err);
+      return [];
     }
   }, [setBoxCameraDeviceId, setBookCameraDeviceId]);
 
@@ -363,57 +381,188 @@ export function useCamera() {
     setIsStreaming(true);
   }, []);
 
-  // Start camera stream with configured resolution preset & hardware capability probing
+  // Start camera stream with configured resolution preset, progressive fallbacks & hardware capability probing
   const startCamera = useCallback(async (
     deviceId?: string,
     overridePreset?: CameraResolutionPreset,
     skipAutoHwTune: boolean = false
   ) => {
     const requestId = ++activeRequestId.current;
+    isStartingCameraRef.current = true;
     setCameraError(null);
     setIsTorchOn(false);
 
-    // Stop existing stream
+    // Check browser MediaDevices availability (e.g. blocked on non-localhost plain HTTP)
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+      isStartingCameraRef.current = false;
+      setIsStreaming(false);
+      const isInsecureLanHttp =
+        typeof window !== 'undefined' &&
+        window.location.protocol === 'http:' &&
+        window.location.hostname !== 'localhost' &&
+        window.location.hostname !== '127.0.0.1';
+      setCameraError(
+        isInsecureLanHttp
+          ? `Browser blocked camera on insecure HTTP (${window.location.origin}). Open http://localhost:3001 on this PC or use https://${window.location.hostname}:3443.`
+          : 'Camera API is unavailable in this browser context. Please use Chrome or Edge on http://localhost:3001 or HTTPS.'
+      );
+      return;
+    }
+
+    // Stop existing stream cleanly and allow Windows UVC/MediaFoundation a brief release settle
+    let hadActiveTrack = false;
     if (streamRef.current) {
       try {
-        streamRef.current.getTracks().forEach((track) => track.stop());
+        const tracks = streamRef.current.getTracks();
+        hadActiveTrack = tracks.some((t) => t.readyState === 'live');
+        tracks.forEach((track) => track.stop());
       } catch (e) {}
       streamRef.current = null;
+    }
+    if (videoRef.current && videoRef.current.srcObject) {
+      videoRef.current.srcObject = null;
+    }
+
+    if (hadActiveTrack) {
+      await new Promise((resolve) => setTimeout(resolve, 180));
+      if (requestId !== activeRequestId.current) return;
     }
 
     const preset = overridePreset || resolutionPresetRef.current || 'max';
     const exactResConstraints = getResolutionConstraints(preset, true);
     const idealResConstraints = getResolutionConstraints(preset, false);
+    const requestedDeviceId = deviceId && deviceId.trim() ? deviceId.trim() : undefined;
 
     try {
-      const devicePart = deviceId ? { deviceId: { exact: deviceId } } : { facingMode: { ideal: 'environment' } };
+      // Build progressive fallback ladder so Windows UVC cameras never fail just because an aggressive resolution/deviceId is rejected
+      const attemptSpecs: { label: string; video: MediaTrackConstraints | boolean; usedFullPreset: boolean }[] = [];
 
-      let stream: MediaStream;
-      try {
-        // 1. Try exact WxH on selected camera first so Chromium doesn't silently downgrade 19.5MP/5.3MP to 1080p
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: false,
-          video: { ...devicePart, ...exactResConstraints }
+      if (requestedDeviceId) {
+        attemptSpecs.push({
+          label: 'target-exact-preset',
+          video: { deviceId: { exact: requestedDeviceId }, ...exactResConstraints },
+          usedFullPreset: true
         });
-      } catch (exactResErr) {
+        attemptSpecs.push({
+          label: 'target-ideal-preset',
+          video: { deviceId: { exact: requestedDeviceId }, ...idealResConstraints },
+          usedFullPreset: true
+        });
+        if (preset !== 'max' && preset !== '1080p') {
+          attemptSpecs.push({
+            label: 'target-1080p',
+            video: { deviceId: { exact: requestedDeviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+            usedFullPreset: false
+          });
+        }
+        attemptSpecs.push({
+          label: 'target-720p',
+          video: { deviceId: { exact: requestedDeviceId }, width: { ideal: 1280 }, height: { ideal: 720 } },
+          usedFullPreset: false
+        });
+        attemptSpecs.push({
+          label: 'target-default',
+          video: { deviceId: { exact: requestedDeviceId } },
+          usedFullPreset: false
+        });
+      }
+
+      // Default / fallback camera attempts (no restrictive exact deviceId or facingMode that can break desktop UVC cams)
+      attemptSpecs.push({
+        label: 'default-exact-preset',
+        video: { ...exactResConstraints },
+        usedFullPreset: true
+      });
+      attemptSpecs.push({
+        label: 'default-ideal-preset',
+        video: { ...idealResConstraints },
+        usedFullPreset: true
+      });
+      if (preset !== 'max' && preset !== '1080p') {
+        attemptSpecs.push({
+          label: 'default-1080p',
+          video: { width: { ideal: 1920 }, height: { ideal: 1080 } },
+          usedFullPreset: false
+        });
+      }
+      attemptSpecs.push({
+        label: 'default-720p',
+        video: { width: { ideal: 1280 }, height: { ideal: 720 } },
+        usedFullPreset: false
+      });
+      attemptSpecs.push({
+        label: 'default-bare',
+        video: true,
+        usedFullPreset: false
+      });
+
+      let stream: MediaStream | null = null;
+      let openedWithFullPreset = false;
+      let lastErr: any = null;
+
+      for (const spec of attemptSpecs) {
+        if (requestId !== activeRequestId.current) return;
         try {
-          // 2. Fallback to ideal WxH on the SAME selected camera
           stream = await navigator.mediaDevices.getUserMedia({
             audio: false,
-            video: { ...devicePart, ...idealResConstraints }
+            video: spec.video
           });
-        } catch (sameDeviceErr) {
-          // 3. Last resort: fallback to default camera if selected deviceId is disconnected/unavailable
-          if (deviceId) {
-            console.warn(`Exact camera ${deviceId} failed, falling back to default camera...`);
-            stream = await navigator.mediaDevices.getUserMedia({
-              audio: false,
-              video: { ...idealResConstraints }
-            });
-          } else {
-            throw sameDeviceErr;
+          openedWithFullPreset = spec.usedFullPreset;
+          break;
+        } catch (attemptErr: any) {
+          lastErr = attemptErr;
+          if (attemptErr?.name === 'NotAllowedError' || attemptErr?.name === 'PermissionDeniedError') {
+            throw attemptErr;
+          }
+          console.warn(`[useCamera] Attempt "${spec.label}" failed (${attemptErr?.name || 'Error'}):`, attemptErr?.message || attemptErr);
+        }
+      }
+
+      // If default camera failed (e.g. device 0 is a virtual/IR/busy camera), probe each enumerated videoinput device directly
+      if (!stream && navigator.mediaDevices.enumerateDevices) {
+        try {
+          const allDevs = await navigator.mediaDevices.enumerateDevices();
+          const candidateDevs = allDevs.filter(
+            (d) => d.kind === 'videoinput' && d.deviceId && d.deviceId !== requestedDeviceId
+          );
+          for (const cand of candidateDevs) {
+            if (requestId !== activeRequestId.current) return;
+            try {
+              stream = await navigator.mediaDevices.getUserMedia({
+                audio: false,
+                video: { deviceId: { exact: cand.deviceId } }
+              });
+              openedWithFullPreset = false;
+              console.info(`[useCamera] Recovered camera via enumerated device: ${cand.label || cand.deviceId}`);
+              break;
+            } catch (candErr: any) {
+              lastErr = candErr;
+              if (candErr?.name === 'NotAllowedError' || candErr?.name === 'PermissionDeniedError') {
+                throw candErr;
+              }
+            }
+          }
+        } catch (enumProbeErr: any) {
+          if (enumProbeErr?.name === 'NotAllowedError' || enumProbeErr?.name === 'PermissionDeniedError') {
+            throw enumProbeErr;
           }
         }
+      }
+
+      // Final transient retry for Windows UVC busy/settling locks
+      if (!stream && (lastErr?.name === 'NotReadableError' || lastErr?.name === 'TrackStartError')) {
+        await new Promise((resolve) => setTimeout(resolve, 350));
+        if (requestId !== activeRequestId.current) return;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
+          openedWithFullPreset = false;
+        } catch (retryErr) {
+          lastErr = retryErr;
+        }
+      }
+
+      if (!stream) {
+        throw lastErr || new Error('Unable to open any camera device');
       }
 
       // If a newer startCamera request was made while awaiting getUserMedia, discard this stream
@@ -424,22 +573,29 @@ export function useCamera() {
 
       let videoTrack = stream.getVideoTracks()[0];
 
-      // Inspect capabilities & enforce exact 1920x1080 lock when preset is 'max'
+      // Inspect capabilities & safely enforce exact 1920x1080 lock when preset is 'max'
       let rawCaps: any = null;
       try {
         rawCaps = (videoTrack as any)?.getCapabilities?.() || null;
       } catch (e) {}
 
-      if (preset === 'max' && videoTrack) {
+      const initialSettings = videoTrack?.getSettings();
+      const devIdForUpgrade = initialSettings?.deviceId || requestedDeviceId || '';
+
+      if (
+        preset === 'max' &&
+        openedWithFullPreset &&
+        videoTrack &&
+        !failedMaxUpgradeDevicesRef.current.has(devIdForUpgrade)
+      ) {
         const targetW = NATIVE_MAX_RESOLUTION.width;
         const targetH = NATIVE_MAX_RESOLUTION.height;
-        const curSettings = videoTrack.getSettings();
         const canSupportTarget =
           !rawCaps?.width?.max ||
           !rawCaps?.height?.max ||
           (rawCaps.width.max >= targetW && rawCaps.height.max >= targetH);
 
-        if (canSupportTarget && (curSettings.width !== targetW || curSettings.height !== targetH)) {
+        if (canSupportTarget && (initialSettings?.width !== targetW || initialSettings?.height !== targetH)) {
           let locked = false;
           try {
             await videoTrack.applyConstraints({
@@ -456,15 +612,20 @@ export function useCamera() {
 
           // Windows UVC/MediaFoundation often keeps the initial pin unless stream is reopened at exact 1920x1080
           if (!locked) {
-            const devIdToReopen = deviceId || curSettings.deviceId;
+            const fallbackW = initialSettings?.width || 1920;
+            const fallbackH = initialSettings?.height || 1080;
             try {
               stream.getTracks().forEach((t) => t.stop());
+              // Wait for Windows UVC/MediaFoundation to release the hardware pin before reopening
+              await new Promise((resolve) => setTimeout(resolve, 220));
+              if (requestId !== activeRequestId.current) return;
+
               let reopened: MediaStream;
               try {
                 reopened = await navigator.mediaDevices.getUserMedia({
                   audio: false,
                   video: {
-                    ...(devIdToReopen ? { deviceId: { exact: devIdToReopen } } : {}),
+                    ...(devIdForUpgrade ? { deviceId: { exact: devIdForUpgrade } } : {}),
                     width: { exact: targetW },
                     height: { exact: targetH }
                   }
@@ -473,7 +634,7 @@ export function useCamera() {
                 reopened = await navigator.mediaDevices.getUserMedia({
                   audio: false,
                   video: {
-                    ...(devIdToReopen ? { deviceId: { exact: devIdToReopen } } : {}),
+                    ...(devIdForUpgrade ? { deviceId: { exact: devIdForUpgrade } } : {}),
                     width: { ideal: targetW },
                     height: { ideal: targetH }
                   }
@@ -487,14 +648,45 @@ export function useCamera() {
               videoTrack = stream.getVideoTracks()[0];
               rawCaps = (videoTrack as any)?.getCapabilities?.() || rawCaps;
             } catch (reopenErr) {
-              console.warn('[useCamera] Reopen at 1920x1080 failed:', reopenErr);
+              console.warn('[useCamera] Reopen at 1920x1080 failed, recovering working stream:', reopenErr);
+              failedMaxUpgradeDevicesRef.current.add(devIdForUpgrade);
+              await new Promise((resolve) => setTimeout(resolve, 220));
+              if (requestId !== activeRequestId.current) return;
+
+              // Recover the previously working resolution so we NEVER leave stream in a stopped/ended state
+              let recovered: MediaStream | null = null;
+              const recoveryConstraints: (MediaTrackConstraints | boolean)[] = [
+                {
+                  ...(devIdForUpgrade ? { deviceId: { exact: devIdForUpgrade } } : {}),
+                  width: { ideal: fallbackW },
+                  height: { ideal: fallbackH }
+                },
+                devIdForUpgrade ? { deviceId: { exact: devIdForUpgrade } } : true,
+                true
+              ];
+              for (const rc of recoveryConstraints) {
+                try {
+                  recovered = await navigator.mediaDevices.getUserMedia({ audio: false, video: rc });
+                  break;
+                } catch (recErr) {}
+              }
+              if (!recovered) {
+                throw reopenErr;
+              }
+              if (requestId !== activeRequestId.current) {
+                recovered.getTracks().forEach((t) => t.stop());
+                return;
+              }
+              stream = recovered;
+              videoTrack = stream.getVideoTracks()[0];
+              rawCaps = (videoTrack as any)?.getCapabilities?.() || rawCaps;
             }
           }
         }
       }
 
       // Restore saved per-device UVC hardware tuning, or apply super-clear defaults for Native Max
-      const effectiveDeviceId = deviceId || videoTrack?.getSettings()?.deviceId || '';
+      const effectiveDeviceId = videoTrack?.getSettings()?.deviceId || requestedDeviceId || '';
       if (effectiveDeviceId && videoTrack) {
         try {
           const savedHwRaw = localStorage.getItem(`journal_cam_hw_${effectiveDeviceId}`);
@@ -581,17 +773,42 @@ export function useCamera() {
         }
       }
 
-      await updateDeviceList();
+      await updateDeviceList(effectiveDeviceId);
     } catch (err: any) {
       if (requestId !== activeRequestId.current) return;
-      if (err.name === 'AbortError' || err.message?.includes('interrupted')) return;
 
       console.error('Error starting camera stream:', err);
       setIsStreaming(false);
-      if (err.name === 'NotAllowedError') {
-        setCameraError('Camera access was denied. Please allow camera permissions in your browser.');
+
+      // Still enumerate available devices so the user can see/select cameras even when startup fails
+      await updateDeviceList();
+
+      const errName = err?.name || '';
+      const errMsg = err?.message || '';
+      if (errName === 'NotAllowedError' || errName === 'PermissionDeniedError') {
+        setCameraError(
+          'Camera access was denied. Click the camera/lock icon in your browser address bar to Allow camera access, and ensure Windows Settings → Privacy & security → Camera → "Let desktop apps access your camera" is ON.'
+        );
+      } else if (errName === 'NotReadableError' || errName === 'TrackStartError') {
+        setCameraError(
+          'Camera is currently busy or locked by another application (such as the Windows Camera app, CZUR Scanner, Teams/Zoom, or another browser tab). Close other camera apps and click Retry.'
+        );
+      } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+        setCameraError(
+          'No camera detected by the browser. If Windows Camera works, turn ON "Let desktop apps access your camera" in Windows Privacy Settings → Camera, then click Retry.'
+        );
+      } else if (errName === 'OverconstrainedError') {
+        setCameraError(
+          'Camera rejected the requested resolution setting. Click Retry or lower Sensor Resolution to 1080p in Quality settings.'
+        );
       } else {
-        setCameraError('Camera is off or not detected. Please plug in or turn on your camera hardware.');
+        setCameraError(
+          `Camera could not start (${errName || 'Error'}${errMsg ? `: ${errMsg}` : ''}). Please verify camera connection and click Retry.`
+        );
+      }
+    } finally {
+      if (requestId === activeRequestId.current) {
+        isStartingCameraRef.current = false;
       }
     }
   }, [attachStreamToVideo, updateDeviceList]);
@@ -665,16 +882,35 @@ export function useCamera() {
     await startCamera(devId, undefined, true);
   }, [startCamera]);
 
-  // Switch camera
+  // Switch camera (avoids double-calling startCamera when selectedDeviceId state triggers effect)
   const switchCamera = useCallback((newDeviceId: string) => {
-    if (!newDeviceId) return;
+    if (!newDeviceId) {
+      startCamera(undefined);
+      return;
+    }
+    if (newDeviceId === selectedDeviceIdRef.current) {
+      startCamera(newDeviceId);
+      return;
+    }
+    skipNextSelectedEffectRef.current = true;
     setSelectedDeviceId(newDeviceId);
+    selectedDeviceIdRef.current = newDeviceId;
     localStorage.setItem('journal_active_camera_id', newDeviceId);
     startCamera(newDeviceId);
   }, [startCamera]);
 
+  // Explicit user-triggered retry (clears failed-max cache, re-enumerates hardware, restarts stream)
+  const retryCamera = useCallback(async () => {
+    failedMaxUpgradeDevicesRef.current.clear();
+    await updateDeviceList();
+    await startCamera(selectedDeviceIdRef.current || undefined);
+  }, [updateDeviceList, startCamera]);
+
   // Ensure camera stream is actively connected and playing on video element (no blackouts)
   const ensureStreamPlaying = useCallback(() => {
+    // Do not interrupt an in-progress getUserMedia / permission prompt / slow sensor init
+    if (isStartingCameraRef.current) return;
+
     const stream = streamRef.current;
     const video = videoRef.current;
 
@@ -1016,14 +1252,25 @@ export function useCamera() {
 
   // Initialize / switch camera when selectedDeviceId changes
   useEffect(() => {
-    startCamera(selectedDeviceId);
+    if (skipNextSelectedEffectRef.current) {
+      skipNextSelectedEffectRef.current = false;
+      return;
+    }
+    startCamera(selectedDeviceId || undefined);
   }, [selectedDeviceId, startCamera]);
 
-  // Window visibility and focus recovery + stream health check
+  // Window visibility, USB hot-plug devicechange, and focus recovery + stream health check
   useEffect(() => {
     const handleVisibilityOrFocus = () => {
       if (document.visibilityState === 'visible') {
         ensureStreamPlaying();
+      }
+    };
+
+    const handleDeviceChange = async () => {
+      const found = await updateDeviceList();
+      if ((cameraErrorRef.current || !streamRef.current) && found.length > 0) {
+        startCamera(selectedDeviceIdRef.current || undefined);
       }
     };
 
@@ -1034,16 +1281,22 @@ export function useCamera() {
 
     document.addEventListener('visibilitychange', handleVisibilityOrFocus);
     window.addEventListener('focus', handleVisibilityOrFocus);
+    if (navigator.mediaDevices && typeof navigator.mediaDevices.addEventListener === 'function') {
+      navigator.mediaDevices.addEventListener('devicechange', handleDeviceChange);
+    }
 
     return () => {
       clearInterval(heartbeatTimer);
       document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
       window.removeEventListener('focus', handleVisibilityOrFocus);
+      if (navigator.mediaDevices && typeof navigator.mediaDevices.removeEventListener === 'function') {
+        navigator.mediaDevices.removeEventListener('devicechange', handleDeviceChange);
+      }
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((track) => track.stop());
       }
     };
-  }, [ensureStreamPlaying]);
+  }, [ensureStreamPlaying, updateDeviceList, startCamera]);
 
   return {
     videoRef,
@@ -1087,6 +1340,7 @@ export function useCamera() {
     toggleTorch,
     startCamera,
     switchCamera,
+    retryCamera,
     captureSnapshot,
     ensureStreamPlaying
   };
