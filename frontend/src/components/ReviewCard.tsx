@@ -465,16 +465,31 @@ export const ReviewCard: React.FC<ReviewCardProps> = ({
               }`}>
                 {hasImage ? (
                   <>
-                    <img
-                      src={shotInfo?.previewDataUrl?.startsWith('/proofs') ? shotInfo.previewDataUrl : (shotInfo?.previewDataUrl || `/proofs/${encodeURIComponent(isbn)}/${encodeURIComponent(shotInfo?.filename || '')}?t=${Date.now()}`)}
-                      alt={def.label}
-                      className={`w-full h-full object-cover cursor-pointer transition-all ${isCurrentlyRetaking ? 'opacity-75 contrast-125' : 'hover:opacity-90'}`}
-                      onClick={() => {
-                        setSelectedPreview(shotInfo?.previewDataUrl || `/proofs/${encodeURIComponent(isbn)}/${encodeURIComponent(shotInfo?.filename || '')}`);
-                        setPreviewZoom(1);
-                        setPreviewPan({ x: 0, y: 0 });
-                      }}
-                    />
+                    {(() => {
+                      const rawUrl = shotInfo?.previewDataUrl?.startsWith('/proofs')
+                        ? shotInfo.previewDataUrl
+                        : (shotInfo?.previewDataUrl || `/proofs/${encodeURIComponent(isbn)}/${encodeURIComponent(shotInfo?.filename || '')}`);
+                      const cardThumbUrl = rawUrl.startsWith('/proofs/')
+                        ? (() => {
+                            const [pathPart, queryPart] = rawUrl.split('?');
+                            return `/api/thumbnail/${pathPart.slice('/proofs/'.length)}?w=480${queryPart ? `&${queryPart}` : ''}`;
+                          })()
+                        : rawUrl;
+                      return (
+                        <img
+                          src={cardThumbUrl}
+                          alt={def.label}
+                          loading="lazy"
+                          decoding="async"
+                          className={`w-full h-full object-cover cursor-pointer transition-all ${isCurrentlyRetaking ? 'opacity-75 contrast-125' : 'hover:opacity-90'}`}
+                          onClick={() => {
+                            setSelectedPreview(rawUrl);
+                            setPreviewZoom(1);
+                            setPreviewPan({ x: 0, y: 0 });
+                          }}
+                        />
+                      );
+                    })()}
                     {isCurrentlyRetaking && (
                       <>
                         <div className="absolute inset-0 bg-amber-950/20 backdrop-blur-[1px] pointer-events-none flex items-center justify-center">

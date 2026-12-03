@@ -309,7 +309,10 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
       const url = `/api/s3/export-qc-report?client=${clientParam}&lotNumber=${encodeURIComponent(lotParam)}&date=${encodeURIComponent(dateParam)}&scope=captured&format=${format}`;
       
       const res = await fetch(url);
-      if (!res.ok) throw new Error('Failed to generate export file');
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || 'Failed to generate export file');
+      }
       const blob = await res.blob();
       const downloadUrl = window.URL.createObjectURL(blob);
       const a = document.createElement('a');

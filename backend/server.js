@@ -29,6 +29,11 @@ process.on('uncaughtException', (err) => {
 
 // Offload heavy synchronous XLSX.write serialization to a worker thread so HTTP requests never freeze
 function writeXlsxWorkbookAsync(workbook) {
+  const fallbackSync = (reason) => {
+    if (reason) console.warn('[XLSX Worker Fallback]', reason);
+    return XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' });
+  };
+
   return new Promise((resolve, reject) => {
     try {
       const workerUrl = new URL('./utils/xlsxWorker.js', import.meta.url);
@@ -37,28 +42,39 @@ function writeXlsxWorkbookAsync(workbook) {
       worker.on('message', (msg) => {
         if (settled) return;
         settled = true;
+        worker.terminate().catch(() => {});
         if (msg && msg.ok && msg.buffer) {
           resolve(Buffer.from(msg.buffer));
         } else {
-          reject(new Error(msg?.error || 'XLSX worker failed'));
+          try {
+            resolve(fallbackSync(msg?.error || 'XLSX worker returned empty buffer'));
+          } catch (syncErr) {
+            reject(syncErr);
+          }
         }
-        worker.terminate().catch(() => {});
       });
       worker.on('error', (err) => {
         if (settled) return;
         settled = true;
-        reject(err);
+        try {
+          resolve(fallbackSync(err?.message || String(err)));
+        } catch (syncErr) {
+          reject(syncErr);
+        }
       });
       worker.on('exit', (code) => {
         if (!settled && code !== 0) {
           settled = true;
-          reject(new Error(`XLSX worker exited with code ${code}`));
+          try {
+            resolve(fallbackSync(`XLSX worker exited with code ${code}`));
+          } catch (syncErr) {
+            reject(syncErr);
+          }
         }
       });
     } catch (e) {
-      // Fallback to synchronous write if worker cannot be spawned
       try {
-        resolve(XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }));
+        resolve(fallbackSync(e?.message));
       } catch (syncErr) {
         reject(syncErr);
       }
@@ -2111,82 +2127,284 @@ app.use((err, req, res, next) => {
 
 
 // -------------------------------------------------------------
-// High-Speed Thumbnail Generator & Disk Cache
+// High-Speed Thumbnail Generator & Disk Cache (Async + Bounded Concurrency)
 // -------------------------------------------------------------
-async function getOrGenerateThumbnail(dir, filename) {
-  try {
-    let originalPath = path.join(config.storagePath, dir, filename);
-    if (!fs.existsSync(originalPath)) {
-      const baseId = getBaseIsbn(dir);
-      if (baseId && baseId !== dir) {
-        originalPath = path.join(config.storagePath, baseId, filename);
+const inFlightThumbnails = new Map();
+const inFlightProofFetches = new Map();
+const MAX_THUMB_CONCURRENCY = 4;
+let activeThumbJobs = 0;
+const thumbWaitQueue = [];
+
+function runWithThumbLimit(fn) {
+  if (activeThumbJobs < MAX_THUMB_CONCURRENCY) {
+    activeThumbJobs++;
+    return Promise.resolve().then(fn).finally(() => {
+      activeThumbJobs--;
+      if (thumbWaitQueue.length > 0) {
+        const next = thumbWaitQueue.shift();
+        next();
+      }
+    });
+  }
+  return new Promise((resolve, reject) => {
+    thumbWaitQueue.push(() => {
+      activeThumbJobs++;
+      Promise.resolve().then(fn).then(resolve, reject).finally(() => {
+        activeThumbJobs--;
+        if (thumbWaitQueue.length > 0) {
+          const next = thumbWaitQueue.shift();
+          next();
+        }
+      });
+    });
+  });
+}
+
+function findLocalProofPath(dir, filename) {
+  if (dir === '_boxes') {
+    const parts = filename.split(/[\\\/]/);
+    if (parts.length >= 2) {
+      const boxKey = parts[0];
+      const boxFile = parts.slice(1).join('/');
+      const parsedKey = parseBoxKey(boxKey);
+      if (parsedKey) {
+        const foundBoxDir = findBoxStorageDir(parsedKey.lotNumber, parsedKey.boxNumber);
+        if (foundBoxDir) {
+          const fp = path.join(foundBoxDir, boxFile);
+          if (isValidImageFile(fp)) return fp;
+        }
+      }
+      for (const bDir of getAllCandidateBoxesDirs()) {
+        const directFile = path.join(bDir, boxKey, boxFile);
+        if (isValidImageFile(directFile)) return directFile;
       }
     }
-    if (!isValidImageFile(originalPath)) {
-      // Check candidate peers to fetch original photo on the fly
-      const targetPeers = getAllTargetPeers();
-      for (const peerAddr of targetPeers) {
-        try {
-          const peerUrl = `http://${peerAddr}/proofs/${encodeURIComponent(dir)}/${encodeURIComponent(filename)}`;
-          const pRes = await fetch(peerUrl, { headers: getLocalHeadersForPeer(), signal: AbortSignal.timeout(2000) }).catch(() => null);
-          if (pRes && pRes.ok) {
-            const buf = Buffer.from(await pRes.arrayBuffer());
-            if (buf.length > 500) {
-              fs.ensureDirSync(path.dirname(originalPath));
-              fs.writeFileSync(originalPath, buf);
-              break;
-            }
-          }
-        } catch (e) {}
-      }
-    }
-    if (!isValidImageFile(originalPath)) {
-      return null;
-    }
-
-    const thumbDir = path.join(config.storagePath, '.thumbnails', dir);
-    const thumbPath = path.join(thumbDir, filename);
-
-    // If cached thumbnail exists and is newer than original, return it
-    if (fs.existsSync(thumbPath)) {
-      const origStat = fs.statSync(originalPath);
-      const thumbStat = fs.statSync(thumbPath);
-      if (thumbStat.mtime >= origStat.mtime && thumbStat.size > 200) {
-        return thumbPath;
-      }
-    }
-
-    // Generate fast thumbnail (120x120 cover, jpeg quality 80)
-    fs.ensureDirSync(thumbDir);
-    await sharp(originalPath)
-      .resize(120, 120, { fit: 'cover' })
-      .jpeg({ quality: 80 })
-      .toFile(thumbPath);
-
-    return thumbPath;
-  } catch (err) {
-    console.warn(`[Thumbnail] Generation failed for ${dir}/${filename}:`, err.message);
     return null;
   }
+
+  const candidateBases = [config.storagePath];
+  if (config.clientProfiles) {
+    for (const p of Object.values(config.clientProfiles)) {
+      if (p?.storagePath && !candidateBases.includes(p.storagePath)) {
+        candidateBases.push(p.storagePath);
+      }
+    }
+  }
+  if (config.storagePath) {
+    const parentDir = path.dirname(config.storagePath);
+    if (parentDir && !candidateBases.includes(parentDir)) {
+      candidateBases.push(parentDir);
+    }
+  }
+
+  const baseId = getBaseIsbn(dir);
+  for (const base of candidateBases) {
+    if (!base) continue;
+    const direct = path.join(base, dir, filename);
+    if (isValidImageFile(direct)) return direct;
+    if (baseId && baseId !== dir) {
+      const baseFallback = path.join(base, baseId, filename);
+      if (isValidImageFile(baseFallback)) return baseFallback;
+    }
+  }
+  return null;
 }
+
+async function fetchMissingProofToLocal(dir, filename) {
+  const dedupeKey = `${dir}/${filename}`;
+  if (inFlightProofFetches.has(dedupeKey)) {
+    return await inFlightProofFetches.get(dedupeKey);
+  }
+
+  const task = (async () => {
+    const isBox = dir === '_boxes';
+    const relUrlPath = isBox
+      ? `/_boxes/${filename.split('/').map(encodeURIComponent).join('/')}`
+      : `/${encodeURIComponent(dir)}/${encodeURIComponent(filename)}`;
+
+    // 1. Try reachable LAN peers in parallel/fast sequence
+    const targetPeers = (isBox ? getBoxSourcePeers() : getAllTargetPeers()).filter(addr => isPeerAvailable(addr));
+    for (const peerAddr of targetPeers) {
+      try {
+        const peerUrl = `http://${peerAddr}/proofs${relUrlPath}`;
+        const peerRes = await fetch(peerUrl, {
+          headers: getLocalHeadersForPeer(),
+          signal: AbortSignal.timeout(2000)
+        }).catch(() => null);
+        if (!peerRes) {
+          markPeerFailure(peerAddr);
+          continue;
+        }
+        markPeerSuccess(peerAddr);
+        if (peerRes.ok) {
+          const buffer = Buffer.from(await peerRes.arrayBuffer());
+          if (buffer.length > 500) {
+            let baseStorage = config.storagePath;
+            if (isBox) {
+              const boxKey = filename.split('/')[0];
+              const parsedBox = boxKey ? parseBoxKey(boxKey) : null;
+              if (parsedBox) baseStorage = getPreferredClientStorageForLot(parsedBox.lotNumber);
+            }
+            const localFilePath = path.join(baseStorage, dir, filename);
+            await fs.promises.mkdir(path.dirname(localFilePath), { recursive: true });
+            await fs.promises.writeFile(localFilePath, buffer);
+            if (isBox) invalidateBoxesDiskCache();
+            return { filePath: localFilePath, buffer, contentType: peerRes.headers.get('content-type') || 'image/jpeg' };
+          }
+        }
+      } catch (e) {}
+    }
+
+    // 2. Fallback to AWS S3 cloud for non-box proof images
+    if (!isBox) {
+      try {
+        const activeClient = config.activeClient || 'Mustang';
+        const isMustang = activeClient === 'Mustang';
+        const eff = getEffectiveS3Config({}, activeClient);
+        const s3 = getS3Client(eff);
+        if (eff.isConfigured && s3) {
+          const candidateKeys = [];
+          if (isMustang) {
+            candidateKeys.push(`innoscanmussgp1/JournalVerificationImages/${dir}/${filename}`);
+            candidateKeys.push(`innoscanmussgp1/${dir}/${filename}`);
+          } else {
+            for (const [, cache] of s3ExplorerCaches.entries()) {
+              if (cache?.isbns?.has(dir)) {
+                const s3Item = cache.isbns.get(dir);
+                const matchingFile = s3Item.files?.find(f => f.filename.toLowerCase() === filename.toLowerCase());
+                if (matchingFile && matchingFile.key) {
+                  candidateKeys.unshift(matchingFile.key);
+                }
+              }
+            }
+            const dateStr = new Date().toISOString().slice(0, 10);
+            candidateKeys.push(`Phase-09/Lot-160J/${dateStr}/${dir}/${filename}`);
+            candidateKeys.push(`Phase-09/Lot-159J/${dateStr}/${dir}/${filename}`);
+            candidateKeys.push(`Phase-09/Lot-156J/${dateStr}/${dir}/${filename}`);
+          }
+
+          for (const s3Key of candidateKeys) {
+            try {
+              const s3Obj = await s3.send(new GetObjectCommand({ Bucket: eff.s3Bucket, Key: s3Key }));
+              if (s3Obj && s3Obj.Body) {
+                const bytes = await s3Obj.Body.transformToByteArray();
+                const buffer = Buffer.from(bytes);
+                if (buffer.length > 100) {
+                  const localFilePath = path.join(config.storagePath, dir, filename);
+                  await fs.promises.mkdir(path.dirname(localFilePath), { recursive: true });
+                  await fs.promises.writeFile(localFilePath, buffer);
+                  return { filePath: localFilePath, buffer, contentType: s3Obj.ContentType || 'image/jpeg' };
+                }
+              }
+            } catch (s3Err) {}
+          }
+        }
+      } catch (s3FallbackErr) {
+        console.warn('[/proofs S3 Fallback Error]:', s3FallbackErr.message);
+      }
+    }
+
+    return null;
+  })();
+
+  inFlightProofFetches.set(dedupeKey, task);
+  try {
+    return await task;
+  } finally {
+    inFlightProofFetches.delete(dedupeKey);
+  }
+}
+
+async function getOrGenerateThumbnail(dir, filename, width = 120) {
+  const targetWidth = Math.max(80, Math.min(800, parseInt(width, 10) || 120));
+  const thumbKey = `${targetWidth}:${dir}/${filename}`;
+  if (inFlightThumbnails.has(thumbKey)) {
+    return await inFlightThumbnails.get(thumbKey);
+  }
+
+  const job = (async () => {
+    try {
+      let originalPath = findLocalProofPath(dir, filename);
+      if (!originalPath) {
+        const fetched = await fetchMissingProofToLocal(dir, filename);
+        originalPath = fetched?.filePath || null;
+      }
+      if (!originalPath) return null;
+
+      const thumbSubdir = targetWidth === 120 ? dir : path.join(`w${targetWidth}`, dir);
+      const thumbDir = path.join(config.storagePath, '.thumbnails', thumbSubdir);
+      const thumbPath = path.join(thumbDir, filename);
+
+      try {
+        const [origStat, thumbStat] = await Promise.all([
+          fs.promises.stat(originalPath),
+          fs.promises.stat(thumbPath)
+        ]);
+        if (thumbStat.mtimeMs >= origStat.mtimeMs && thumbStat.size > 200) {
+          return thumbPath;
+        }
+      } catch (e) {}
+
+      await fs.promises.mkdir(path.dirname(thumbPath), { recursive: true });
+      await runWithThumbLimit(async () => {
+        const pipeline = sharp(originalPath);
+        if (targetWidth <= 160) {
+          pipeline.resize(targetWidth, targetWidth, { fit: 'cover' });
+        } else {
+          pipeline.resize(targetWidth, null, { fit: 'inside', withoutEnlargement: true });
+        }
+        await pipeline.jpeg({ quality: targetWidth <= 160 ? 78 : 84 }).toFile(thumbPath);
+      });
+
+      return thumbPath;
+    } catch (err) {
+      console.warn(`[Thumbnail] Generation failed for ${dir}/${filename}:`, err.message);
+      return null;
+    }
+  })();
+
+  inFlightThumbnails.set(thumbKey, job);
+  try {
+    return await job;
+  } finally {
+    inFlightThumbnails.delete(thumbKey);
+  }
+}
+
+app.get('/api/thumbnail/_boxes/:boxKey/:file', async (req, res) => {
+  try {
+    const boxKey = decodeURIComponent(req.params.boxKey);
+    const file = decodeURIComponent(req.params.file);
+    const width = req.query.w || 120;
+    const thumbPath = await getOrGenerateThumbnail('_boxes', `${boxKey}/${file}`, width);
+    if (thumbPath && fs.existsSync(thumbPath)) {
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      return res.sendFile(thumbPath);
+    }
+    const localPath = findLocalProofPath('_boxes', `${boxKey}/${file}`);
+    if (localPath) {
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      return res.sendFile(localPath);
+    }
+    res.status(404).send('Image not found');
+  } catch (e) {
+    res.status(500).send('Thumbnail error');
+  }
+});
 
 app.get('/api/thumbnail/:dir/:file', async (req, res) => {
   try {
     const dir = decodeURIComponent(req.params.dir);
     const file = decodeURIComponent(req.params.file);
-    const thumbPath = await getOrGenerateThumbnail(dir, file);
+    const width = req.query.w || 120;
+    const thumbPath = await getOrGenerateThumbnail(dir, file, width);
     if (thumbPath && fs.existsSync(thumbPath)) {
       res.setHeader('Cache-Control', 'public, max-age=604800, immutable');
       return res.sendFile(thumbPath);
     }
 
-    // Fallback: serve original if thumbnail fails
-    let originalPath = path.join(config.storagePath, dir, file);
-    if (!fs.existsSync(originalPath)) {
-      const baseId = getBaseIsbn(dir);
-      if (baseId && baseId !== dir) originalPath = path.join(config.storagePath, baseId, file);
-    }
-    if (isValidImageFile(originalPath)) {
+    const originalPath = findLocalProofPath(dir, file);
+    if (originalPath) {
       res.setHeader('Cache-Control', 'public, max-age=86400');
       return res.sendFile(originalPath);
     }
@@ -2207,182 +2425,30 @@ app.use('/proofs', async (req, res, next) => {
     if (parts.length >= 3) {
       const boxKey = parts[1];
       const filename = parts[2];
-      const parsedKey = parseBoxKey(boxKey);
-
-      // 1. Strict lot+box lookup via canonical disk index
-      if (parsedKey) {
-        const foundBoxDir = findBoxStorageDir(parsedKey.lotNumber, parsedKey.boxNumber);
-        if (foundBoxDir) {
-          const filePath = path.join(foundBoxDir, filename);
-          if (isValidImageFile(filePath)) {
-            res.setHeader('Cache-Control', 'no-cache, must-revalidate');
-            return res.sendFile(filePath);
-          }
-        }
-      }
-
-      // 2. Exact boxKey directory match across candidate _boxes directories
-      const candidateDirs = getAllCandidateBoxesDirs();
-      for (const bDir of candidateDirs) {
-        const directFile = path.join(bDir, boxKey, filename);
-        if (isValidImageFile(directFile)) {
-          res.setHeader('Cache-Control', 'no-cache, must-revalidate');
-          return res.sendFile(directFile);
-        }
+      const localBoxFile = findLocalProofPath('_boxes', `${boxKey}/${filename}`);
+      if (localBoxFile) {
+        res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+        return res.sendFile(localBoxFile);
       }
     }
   }
 
   express.static(config.storagePath)(req, res, async () => {
     const cleanReqPath = decodeURIComponent(req.path.split('?')[0]).replace(/^[\\\/]/, '');
-
-    // Fallback for multi-part files stored in base ISBN directory
     const pathParts = cleanReqPath.split(/[\\\/]/);
     if (pathParts.length >= 2) {
-      const [idPart, ...rest] = pathParts;
-      const baseId = getBaseIsbn(idPart);
-      if (baseId && baseId !== idPart) {
-        const fallbackPath = path.join(config.storagePath, baseId, rest.join(path.sep));
-        if (isValidImageFile(fallbackPath)) {
-          return res.sendFile(fallbackPath);
-        }
+      const [dirPart, ...rest] = pathParts;
+      const filePart = rest.join('/');
+      const localAlt = findLocalProofPath(dirPart, filePart);
+      if (localAlt) {
+        return res.sendFile(localAlt);
       }
-    }
-
-    // Multi-client storage fallback (e.g. proof stored in Jaguar while active profile is Mustang or vice-versa)
-    if (config.clientProfiles) {
-      for (const p of Object.values(config.clientProfiles)) {
-        if (p.storagePath && p.storagePath !== config.storagePath) {
-          const altPath = path.join(p.storagePath, cleanReqPath);
-          if (isValidImageFile(altPath)) {
-            return res.sendFile(altPath);
-          }
-        }
+      const fetched = await fetchMissingProofToLocal(dirPart, filePart);
+      if (fetched?.buffer) {
+        res.set('Content-Type', fetched.contentType || 'image/jpeg');
+        res.set('Cache-Control', dirPart === '_boxes' ? 'no-cache, must-revalidate' : 'public, max-age=86400');
+        return res.send(fetched.buffer);
       }
-    }
-
-    // Fallback for parent root folder (e.g. C:\Journal_Proofs) across both Mustang and Jaguar
-    const parentDir = path.dirname(config.storagePath);
-    if (fs.existsSync(parentDir)) {
-      const legacyPath = path.join(parentDir, cleanReqPath);
-      if (isValidImageFile(legacyPath)) {
-        return res.sendFile(legacyPath);
-      }
-      if (pathParts.length >= 2) {
-        const [idPart, ...rest] = pathParts;
-        const baseId = getBaseIsbn(idPart);
-        if (baseId && baseId !== idPart) {
-          const legacyBaseFallback = path.join(parentDir, baseId, rest.join(path.sep));
-          if (isValidImageFile(legacyBaseFallback)) {
-            return res.sendFile(legacyBaseFallback);
-          }
-        }
-      }
-    }
-
-    // If not found locally, transparently fetch from peer PCs (e.g. PC 1 & PC 2) over LAN and cache locally
-    const targetPeers = req.path.startsWith('/_boxes/') ? getBoxSourcePeers() : getAllTargetPeers();
-    if (targetPeers.length > 0) {
-      for (const peerAddr of targetPeers) {
-        if (!isPeerAvailable(peerAddr)) continue;
-        try {
-          const peerUrl = `http://${peerAddr}/proofs${req.url}`;
-          const peerRes = await fetch(peerUrl, {
-            headers: getLocalHeadersForPeer(),
-            signal: AbortSignal.timeout(2500)
-          }).catch(() => null);
-          if (peerRes && peerRes.ok) {
-            markPeerSuccess(peerAddr);
-            const buffer = Buffer.from(await peerRes.arrayBuffer());
-            if (buffer.length > 100) {
-              // Save to local disk so future requests are instant
-              try {
-                const cleanPath = decodeURIComponent(req.path.split('?')[0]).replace(/^[\\\/]/, '');
-                let baseStorage = config.storagePath;
-                if (cleanPath.startsWith('_boxes/') || cleanPath.startsWith('_boxes\\')) {
-                  const boxParts = cleanPath.split(/[\\\/]/);
-                  const parsedBox = boxParts[1] ? parseBoxKey(boxParts[1]) : null;
-                  if (parsedBox) {
-                    baseStorage = getPreferredClientStorageForLot(parsedBox.lotNumber);
-                  }
-                }
-                const localFilePath = path.join(baseStorage, cleanPath);
-                fs.ensureDirSync(path.dirname(localFilePath));
-                fs.writeFileSync(localFilePath, buffer);
-                if (cleanPath.startsWith('_boxes/') || cleanPath.startsWith('_boxes\\')) {
-                  invalidateBoxesDiskCache();
-                }
-              } catch (e) {}
-
-              res.set('Content-Type', peerRes.headers.get('content-type') || 'image/jpeg');
-              res.set('Cache-Control', 'no-cache, must-revalidate');
-              return res.send(buffer);
-            }
-          }
-        } catch (err) {}
-      }
-    }
-    // If not found locally or on peer, transparently fetch from AWS S3 cloud and cache locally
-    try {
-      const cleanReqParts = cleanReqPath.split(/[\\\/]/);
-      if (cleanReqParts.length >= 2) {
-        const identifier = cleanReqParts[0];
-        const reqFilename = cleanReqParts.slice(1).join('/');
-        const activeClient = config.activeClient || 'Mustang';
-        const isMustang = activeClient === 'Mustang';
-        const eff = getEffectiveS3Config({}, activeClient);
-        const s3 = getS3Client(eff);
-
-        if (eff.isConfigured && s3) {
-          const candidateKeys = [];
-          if (isMustang) {
-            candidateKeys.push(`innoscanmussgp1/JournalVerificationImages/${identifier}/${reqFilename}`);
-            candidateKeys.push(`innoscanmussgp1/${identifier}/${reqFilename}`);
-          } else {
-            for (const [, cache] of s3ExplorerCaches.entries()) {
-              if (cache?.isbns?.has(identifier)) {
-                const s3Item = cache.isbns.get(identifier);
-                const matchingFile = s3Item.files?.find(f => f.filename.toLowerCase() === reqFilename.toLowerCase());
-                if (matchingFile && matchingFile.key) {
-                  candidateKeys.unshift(matchingFile.key);
-                }
-              }
-            }
-            const dateStr = new Date().toISOString().slice(0, 10);
-            candidateKeys.push(`Phase-09/Lot-159J/${dateStr}/${identifier}/${reqFilename}`);
-            candidateKeys.push(`Phase-09/Lot-156J/${dateStr}/${identifier}/${reqFilename}`);
-          }
-
-          for (const s3Key of candidateKeys) {
-            try {
-              const s3Obj = await s3.send(new GetObjectCommand({
-                Bucket: eff.s3Bucket,
-                Key: s3Key
-              }));
-              if (s3Obj && s3Obj.Body) {
-                const bytes = await s3Obj.Body.transformToByteArray();
-                const buffer = Buffer.from(bytes);
-                if (buffer.length > 100) {
-                  // Save to local disk so future requests are instantaneous
-                  try {
-                    const localFilePath = path.join(config.storagePath, identifier, reqFilename);
-                    fs.ensureDirSync(path.dirname(localFilePath));
-                    fs.writeFileSync(localFilePath, buffer);
-                  } catch (e) {}
-
-                  res.set('Content-Type', s3Obj.ContentType || 'image/jpeg');
-                  res.set('Cache-Control', 'public, max-age=86400');
-                  return res.send(buffer);
-                }
-              }
-            } catch (s3Err) {
-              // Try next candidate key
-            }
-          }
-        }
-      }
-    } catch (s3FallbackErr) {
-      console.warn('[/proofs S3 Fallback Error]:', s3FallbackErr.message);
     }
 
     res.status(404).send('Proof image not found');
@@ -6251,7 +6317,7 @@ async function pullSingleBoxShotsFromPeer(lotNumber, boxNumber) {
         const peerApiUrl = `http://${peerAddr}/api/sync/get-box-shots?lotNumber=${encodeURIComponent(lotNumber || '')}&boxNumber=${encodeURIComponent(boxNumber || '')}&client=${encodeURIComponent(targetClient)}`;
         const apiRes = await fetch(peerApiUrl, {
           headers: getLocalHeadersForPeer(),
-          signal: AbortSignal.timeout(1500)
+          signal: AbortSignal.timeout(900)
         }).catch(() => null);
 
         if (!apiRes) {
@@ -6264,46 +6330,52 @@ async function pullSingleBoxShotsFromPeer(lotNumber, boxNumber) {
         const apiData = await apiRes.json().catch(() => null);
         if (!apiData?.boxShots) return false;
 
-        let pulledAny = false;
-        if (
+        const want1 = Boolean(
           apiData.boxShots.hasBoxShot &&
           apiData.boxShots.boxShotUrl &&
           doesBoxUrlMatchLotAndBox(apiData.boxShots.boxShotUrl, lotNumber, boxNumber, { allowBothUnassigned: true }) &&
           !isValidImageFile(path.join(destBoxDir, 'shot_1_box_a.jpg'))
-        ) {
-          const imgRes = await fetch(`http://${peerAddr}${apiData.boxShots.boxShotUrl}`, {
-            headers: getLocalHeadersForPeer(),
-            signal: AbortSignal.timeout(3500)
-          }).catch(() => null);
-          if (imgRes && imgRes.ok) {
-            const buf = Buffer.from(await imgRes.arrayBuffer());
-            if (buf.length > 1024) {
-              fs.ensureDirSync(destBoxDir);
-              await fs.writeFile(path.join(destBoxDir, 'shot_1_box_a.jpg'), buf);
-              pulledAny = true;
-            }
-          }
-        }
-
-        if (
+        );
+        const want2 = Boolean(
           apiData.boxShots.hasUnboxShot &&
           apiData.boxShots.unboxShotUrl &&
           doesBoxUrlMatchLotAndBox(apiData.boxShots.unboxShotUrl, lotNumber, boxNumber, { allowBothUnassigned: true }) &&
           !isValidImageFile(path.join(destBoxDir, 'shot_2_box_b.jpg'))
-        ) {
-          const imgRes2 = await fetch(`http://${peerAddr}${apiData.boxShots.unboxShotUrl}`, {
-            headers: getLocalHeadersForPeer(),
-            signal: AbortSignal.timeout(3500)
-          }).catch(() => null);
-          if (imgRes2 && imgRes2.ok) {
-            const buf2 = Buffer.from(await imgRes2.arrayBuffer());
-            if (buf2.length > 1024) {
-              fs.ensureDirSync(destBoxDir);
-              await fs.writeFile(path.join(destBoxDir, 'shot_2_box_b.jpg'), buf2);
-              pulledAny = true;
+        );
+
+        const [pulled1, pulled2] = await Promise.all([
+          want1 ? (async () => {
+            const imgRes = await fetch(`http://${peerAddr}${apiData.boxShots.boxShotUrl}`, {
+              headers: getLocalHeadersForPeer(),
+              signal: AbortSignal.timeout(2500)
+            }).catch(() => null);
+            if (imgRes && imgRes.ok) {
+              const buf = Buffer.from(await imgRes.arrayBuffer());
+              if (buf.length > 1024) {
+                await fs.promises.mkdir(destBoxDir, { recursive: true });
+                await fs.promises.writeFile(path.join(destBoxDir, 'shot_1_box_a.jpg'), buf);
+                return true;
+              }
             }
-          }
-        }
+            return false;
+          })() : Promise.resolve(false),
+          want2 ? (async () => {
+            const imgRes2 = await fetch(`http://${peerAddr}${apiData.boxShots.unboxShotUrl}`, {
+              headers: getLocalHeadersForPeer(),
+              signal: AbortSignal.timeout(2500)
+            }).catch(() => null);
+            if (imgRes2 && imgRes2.ok) {
+              const buf2 = Buffer.from(await imgRes2.arrayBuffer());
+              if (buf2.length > 1024) {
+                await fs.promises.mkdir(destBoxDir, { recursive: true });
+                await fs.promises.writeFile(path.join(destBoxDir, 'shot_2_box_b.jpg'), buf2);
+                return true;
+              }
+            }
+            return false;
+          })() : Promise.resolve(false)
+        ]);
+        const pulledAny = pulled1 || pulled2;
 
         if (pulledAny) {
           const peerEntry = peerRegistry.get(peerAddr);
@@ -9530,6 +9602,19 @@ app.get('/api/gallery/list', async (req, res) => {
           saveIsbnMetadata(dir.name, metadata).catch(() => {});
         }
 
+        const lightMeta = metadata ? {
+          isbn: metadata.isbn,
+          lotNumber: metadata.lotNumber,
+          boxNumber: metadata.boxNumber,
+          operator: metadata.operator,
+          station: metadata.station,
+          createdAt: metadata.createdAt,
+          updatedAt: metadata.updatedAt,
+          bookDetails: metadata.bookDetails,
+          s3Upload: metadata.s3Upload,
+          shots: metadata.shots
+        } : null;
+
         items.push({
           isbn: dir.name,
           baseIsbn,
@@ -9548,7 +9633,7 @@ app.get('/api/gallery/list', async (req, res) => {
           shot6Url: shots[6],
           shot7Url: shots[7],
           modifiedAt: stat ? stat.mtime : null,
-          metadata
+          metadata: lightMeta
         });
       }
     }

@@ -59,17 +59,26 @@ export const getShotUrl = (item: ProofItem | null | undefined, shotNumber: numbe
   return null;
 };
 
-export const getShotThumbUrl = (item: ProofItem | null | undefined, shotNumber: number): string | null => {
+export const toThumbnailUrl = (shotUrl: string | null | undefined, width: number = 120): string | null => {
+  if (!shotUrl) return null;
+  if (shotUrl.startsWith('/api/thumbnail/')) return shotUrl;
+  if (shotUrl.startsWith('/proofs/')) {
+    const [pathPart, queryPart] = shotUrl.split('?');
+    const rel = pathPart.slice('/proofs/'.length);
+    const sep = queryPart ? `&${queryPart}` : '';
+    return `/api/thumbnail/${rel}?w=${width}${sep}`;
+  }
+  return shotUrl;
+};
+
+export const getShotThumbUrl = (item: ProofItem | null | undefined, shotNumber: number, width: number = 120): string | null => {
   if (!item) return null;
   const numKey = shotNumber;
   const strKey = String(shotNumber);
   if (item.thumbnails && item.thumbnails[numKey]) return item.thumbnails[numKey];
   if (item.thumbnails && item.thumbnails[strKey]) return item.thumbnails[strKey];
   const shotUrl = getShotUrl(item, shotNumber);
-  if (shotUrl) {
-    return `${shotUrl}?thumb=1`;
-  }
-  return null;
+  return toThumbnailUrl(shotUrl, width);
 };
 
 interface SearchViewCatalogProps {
@@ -1090,7 +1099,8 @@ export const SearchViewCatalog: React.FC<SearchViewCatalogProps> = ({
                                         <td className="py-3 px-3">
                                           <div className="flex items-center space-x-1.5">
                                             {[1, 2, 3, 4, 5, 6, 7].map((s) => {
-                                              const shotUrl = item.shots?.[s] || (s === 1 ? item.shot1Url : s === 2 ? item.shot2Url : s === 3 ? item.shot3Url : s === 4 ? item.shot4Url : s === 5 ? item.shot5Url : s === 6 ? item.shot6Url : item.shot7Url);
+                                              const shotUrl = getShotUrl(item, s);
+                                              const thumbUrl = getShotThumbUrl(item, s, 120);
                                               
                                               return (
                                                 <div
@@ -1113,9 +1123,9 @@ export const SearchViewCatalog: React.FC<SearchViewCatalogProps> = ({
                                                       : 'bg-slate-100 border-slate-200'
                                                   }`}
                                                 >
-                                                  {shotUrl ? (
+                                                  {thumbUrl ? (
                                                     <img 
-                                                      src={shotUrl} 
+                                                      src={thumbUrl} 
                                                       alt={`Shot ${s}`} 
                                                       loading="lazy" 
                                                       decoding="async" 
@@ -1414,10 +1424,11 @@ export const SearchViewCatalog: React.FC<SearchViewCatalogProps> = ({
                       {shotUrl ? (
                         <>
                           <img
-                            src={shotUrl}
+                            src={toThumbnailUrl(shotUrl, 480) || shotUrl}
                             alt={def.label}
                             className="w-full h-full object-contain group-hover:scale-105 transition-transform duration-200"
                             loading="lazy"
+                            decoding="async"
                           />
                           <div className="absolute inset-0 bg-slate-900/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
                             <span className="px-2.5 py-1 rounded-lg bg-black/80 text-white text-xs font-bold flex items-center space-x-1 backdrop-blur-xs">
@@ -1716,7 +1727,7 @@ export const SearchViewCatalog: React.FC<SearchViewCatalogProps> = ({
                 const order = [3, 7, 5, 4, 6, 1, 2]; // Front (3), Back (7), Title (5), Spine (4), Edition (6), Box A (1), Box B (2)
                 return order.indexOf(a.shotNumber) - order.indexOf(b.shotNumber);
               }).map((d) => {
-                const thumbUrl = getShotUrl(lightboxData.item, d.shotNumber);
+                const thumbUrl = getShotThumbUrl(lightboxData.item, d.shotNumber, 120);
                 const isSelected = d.shotNumber === lightboxData.currentShotNumber;
 
                 return (

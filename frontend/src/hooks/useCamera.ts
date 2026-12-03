@@ -334,6 +334,8 @@ export function useCamera() {
 
   const photoMaxResolutionRef = useRef<{ width: number; height: number } | null>(photoMaxResolution);
   photoMaxResolutionRef.current = photoMaxResolution;
+  const stillPhotoFailedDeviceRef = useRef<string | null>(null);
+  const lazyCapsAttemptedDeviceRef = useRef<string | null>(null);
 
   const setCaptureMode = useCallback((mode: CameraCaptureMode) => {
     setCaptureModeState(mode);
@@ -1188,7 +1190,8 @@ export function useCamera() {
     const effectiveMode = opts.captureMode || captureModeRef.current || 'still_photo';
 
     // 1. Try Hardware Still Photo (ImageCapture.takePhoto) if enabled — matches Windows Camera App still-image pin quality
-    if (effectiveMode === 'still_photo' && streamRef.current && 'ImageCapture' in window) {
+    const activeDeviceKey = selectedDeviceId || 'default';
+    if (effectiveMode === 'still_photo' && streamRef.current && 'ImageCapture' in window && stillPhotoFailedDeviceRef.current !== activeDeviceKey) {
       const videoTrack = streamRef.current.getVideoTracks()[0];
       if (videoTrack && videoTrack.readyState === 'live') {
         try {
@@ -1198,12 +1201,13 @@ export function useCamera() {
           const preset = resolutionPresetRef.current;
           let maxPhoto = photoMaxResolutionRef.current;
 
-          // Lazy-probe hardware still-photo capabilities if initial startup probe timed out
-          if (!maxPhoto) {
+          // Lazy-probe hardware still-photo capabilities once per device if initial startup probe timed out
+          if (!maxPhoto && lazyCapsAttemptedDeviceRef.current !== activeDeviceKey) {
+            lazyCapsAttemptedDeviceRef.current = activeDeviceKey;
             try {
               const lazyCaps = await Promise.race([
                 imageCapture.getPhotoCapabilities(),
-                new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000))
+                new Promise<null>((resolve) => setTimeout(() => resolve(null), 500))
               ]);
               if (lazyCaps?.imageWidth?.max && lazyCaps?.imageHeight?.max) {
                 maxPhoto = { width: lazyCaps.imageWidth.max, height: lazyCaps.imageHeight.max };
@@ -1230,7 +1234,7 @@ export function useCamera() {
               return await Promise.race([
                 imageCapture.takePhoto(Object.keys(photoSettings).length > 0 ? photoSettings : undefined),
                 new Promise<never>((_, reject) =>
-                  setTimeout(() => reject(new Error('takePhoto timeout')), 5000)
+                  setTimeout(() => reject(new Error('takePhoto timeout')), 2500)
                 )
               ]);
             } catch (paramErr) {
@@ -1239,7 +1243,7 @@ export function useCamera() {
                 return await Promise.race([
                   imageCapture.takePhoto(),
                   new Promise<never>((_, reject) =>
-                    setTimeout(() => reject(new Error('takePhoto retry timeout')), 5000)
+                    setTimeout(() => reject(new Error('takePhoto retry timeout')), 2500)
                   )
                 ]);
               }
@@ -1278,6 +1282,7 @@ export function useCamera() {
             }
           }
         } catch (stillErr) {
+          stillPhotoFailedDeviceRef.current = activeDeviceKey;
           console.warn('[useCamera] Still-photo capture fallback to live stream frame:', stillErr);
         }
       }
