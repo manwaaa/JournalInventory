@@ -12,8 +12,8 @@ if exist "frontend\src\" (
   cd frontend && call npm run build && cd ..
 )
 
-echo   Launching web interface in default browser...
-start "" "http://localhost:3001"
+echo   Launching web interface in default browser (once server is ready)...
+start /b "" cmd /c "timeout /t 3 /nobreak >nul && start "" http://localhost:3001"
 echo.
 echo   Starting Node.js Server (HTTP: 3001, Mobile HTTPS: 3443)...
 echo   Keep this window open while using the tool.

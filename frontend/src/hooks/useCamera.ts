@@ -1155,7 +1155,11 @@ export function useCamera() {
       drawAuditWatermark(canvas, opts.watermark);
     }
 
-    const base64Data = canvas.toDataURL('image/jpeg', quality);
+    // On high-MP captures (> 3MP), JPEG quality 1.0 disables quantization and bloats files 3-4x (15-25MB)
+    // with zero visible improvement over 0.93, causing slow uploads and browser memory lag.
+    const totalPixels = canvas.width * canvas.height;
+    const effectiveJpegQuality = totalPixels > 3_000_000 && quality >= 0.95 ? 0.93 : quality;
+    const base64Data = canvas.toDataURL('image/jpeg', effectiveJpegQuality);
     setLastCaptureInfo({
       width: canvas.width,
       height: canvas.height,

@@ -12,10 +12,59 @@ import dgram from 'dgram';
 
 import http from 'http';
 import https from 'https';
+import zlib from 'zlib';
+import { Worker } from 'worker_threads';
 import selfsigned from 'selfsigned';
 import { S3Client, PutObjectCommand, HeadBucketCommand, ListObjectsV2Command, GetObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import XLSX from 'xlsx';
+
+// Global resilience guards so transient peer/S3/socket errors never crash the local server
+process.on('unhandledRejection', (reason) => {
+  console.error('[Server Resilience] Unhandled promise rejection:', reason?.message || reason);
+});
+process.on('uncaughtException', (err) => {
+  console.error('[Server Resilience] Uncaught exception:', err?.message || err);
+});
+
+// Offload heavy synchronous XLSX.write serialization to a worker thread so HTTP requests never freeze
+function writeXlsxWorkbookAsync(workbook) {
+  return new Promise((resolve, reject) => {
+    try {
+      const workerUrl = new URL('./utils/xlsxWorker.js', import.meta.url);
+      const worker = new Worker(workerUrl, { workerData: { workbook } });
+      let settled = false;
+      worker.on('message', (msg) => {
+        if (settled) return;
+        settled = true;
+        if (msg && msg.ok && msg.buffer) {
+          resolve(Buffer.from(msg.buffer));
+        } else {
+          reject(new Error(msg?.error || 'XLSX worker failed'));
+        }
+        worker.terminate().catch(() => {});
+      });
+      worker.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      });
+      worker.on('exit', (code) => {
+        if (!settled && code !== 0) {
+          settled = true;
+          reject(new Error(`XLSX worker exited with code ${code}`));
+        }
+      });
+    } catch (e) {
+      // Fallback to synchronous write if worker cannot be spawned
+      try {
+        resolve(XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }));
+      } catch (syncErr) {
+        reject(syncErr);
+      }
+    }
+  });
+}
 import {
   initInspectionDb,
   getDbInfo,
@@ -713,6 +762,58 @@ function rebuildManifestIndex() {
       addToIndexMap(manifestIndex.byBoxStrip, stripBoxForIndex(item.boxNumber), item);
     }
   }
+  invalidateManifestResponseCache();
+}
+
+let manifestVersion = 0;
+let cachedManifestJsonBuf = null;
+let cachedManifestGzipBuf = null;
+let cachedManifestSummaryJson = null;
+const cachedBoxesListResponses = new Map(); // cacheKey -> { versionKey, payload }
+
+function invalidateBoxesListResponseCache() {
+  cachedBoxesListResponses.clear();
+}
+
+function invalidateManifestResponseCache() {
+  manifestVersion++;
+  cachedManifestJsonBuf = null;
+  cachedManifestGzipBuf = null;
+  cachedManifestSummaryJson = null;
+  invalidateBoxesListResponseCache();
+}
+
+function getManifestResponseBuffers() {
+  if (!cachedManifestJsonBuf) {
+    const jsonStr = JSON.stringify(manifestData);
+    cachedManifestJsonBuf = Buffer.from(jsonStr, 'utf8');
+    try {
+      cachedManifestGzipBuf = zlib.gzipSync(cachedManifestJsonBuf, { level: 4 });
+    } catch (e) {
+      cachedManifestGzipBuf = null;
+    }
+  }
+  return { jsonBuf: cachedManifestJsonBuf, gzipBuf: cachedManifestGzipBuf };
+}
+
+function getManifestSummaryPayload() {
+  if (!cachedManifestSummaryJson) {
+    const clientCounts = { Jaguar: 0, Mustang: 0 };
+    for (const item of (manifestData.items || [])) {
+      const c = item.client || (isJaguarLot(item.lotNumber, item.project) ? 'Jaguar' : 'Mustang');
+      clientCounts[c] = (clientCounts[c] || 0) + 1;
+    }
+    cachedManifestSummaryJson = {
+      totalCount: manifestData.totalCount || (manifestData.items ? manifestData.items.length : 0),
+      processableCount: manifestData.processableCount || 0,
+      nonProcessableCount: manifestData.nonProcessableCount || 0,
+      lastUpdated: manifestData.lastUpdated || null,
+      filename: manifestData.filename || null,
+      manifests: manifestData.manifests || [],
+      clientCounts
+    };
+  }
+  return cachedManifestSummaryJson;
 }
 
 if (fs.existsSync(MANIFEST_FILE)) {
@@ -730,7 +831,7 @@ if (fs.existsSync(MANIFEST_FILE)) {
     const hasCombinedLots = Array.isArray(manifestData.manifests) && manifestData.manifests.some(m => m.lotNumbers && m.lotNumbers.length > 1);
     if (!Array.isArray(manifestData.manifests) || manifestData.manifests.length === 0 || hasCombinedLots || modifiedClients) {
       rebuildManifestHistory(manifestData);
-      try { fs.writeJsonSync(MANIFEST_FILE, manifestData, { spaces: 2 }); } catch (e) {}
+      try { fs.writeFileSync(MANIFEST_FILE, JSON.stringify(manifestData), 'utf8'); } catch (e) {}
     }
     rebuildManifestIndex();
   } catch (err) {
@@ -740,7 +841,8 @@ if (fs.existsSync(MANIFEST_FILE)) {
 
 function saveManifest() {
   rebuildManifestIndex();
-  fs.writeJson(MANIFEST_FILE, manifestData, { spaces: 2 }).catch(err => {
+  const { jsonBuf } = getManifestResponseBuffers();
+  fs.writeFile(MANIFEST_FILE, jsonBuf).catch(err => {
     console.error('Failed to save manifest.json:', err);
   });
 }
@@ -1041,16 +1143,33 @@ function validateAndCleanBarcode(input, manifestItems = [], activeClient = confi
 }
 
 // Automatically synchronizes and self-heals all metadata files with manifest Lot, Box, and Title info
-async function selfHealAllMetadataWithManifest() {
+async function selfHealAllMetadataWithManifest(force = false) {
   if (!manifestData.items || manifestData.items.length === 0 || !fs.existsSync(config.storagePath)) return;
   try {
     const metaDir = getMetadataDir();
     if (!fs.existsSync(metaDir)) return;
+
+    const healMarkerPath = path.join(metaDir, '.self_heal_state.json');
+    const currentSignature = `${manifestData.lastUpdated || ''}|${manifestData.totalCount || manifestData.items.length}|${config.storagePath}`;
+    if (!force && fs.existsSync(healMarkerPath)) {
+      try {
+        const marker = await fs.readJson(healMarkerPath);
+        if (marker && marker.signature === currentSignature) {
+          return;
+        }
+      } catch (e) {}
+    }
+
     const metaFiles = await fs.readdir(metaDir);
     let healedCount = 0;
+    let processed = 0;
 
     for (const f of metaFiles) {
-      if (!f.endsWith('.json')) continue;
+      if (!f.endsWith('.json') || f.startsWith('.')) continue;
+      processed++;
+      if (processed % 40 === 0) {
+        await new Promise(r => setImmediate(r));
+      }
       const cleanIsbn = f.slice(0, -5);
       const metaPath = path.join(metaDir, f);
       let metadata = await fs.readJson(metaPath).catch(() => null);
@@ -1101,10 +1220,15 @@ async function selfHealAllMetadataWithManifest() {
         if (modified) {
           metadata.updatedAt = new Date().toISOString();
           await fs.writeJson(metaPath, metadata, { spaces: 2 });
+          updateMetadataIndexEntry(cleanIsbn, metadata);
           healedCount++;
         }
       }
     }
+
+    try {
+      await fs.writeJson(healMarkerPath, { signature: currentSignature, updatedAt: new Date().toISOString() });
+    } catch (e) {}
 
     if (healedCount > 0) {
       console.log(`[Manifest Self-Heal] Successfully synced Lot & Box info for ${healedCount} journal(s) from manifest!`);
@@ -1662,73 +1786,138 @@ function readIsbnMetadata(cleanIsbn) {
   return null;
 }
 
-// Fast In-Memory Metadata Index for Box & Cloud Verification calculation
+// Fast Persistent In-Memory Metadata Index for Box & Cloud Verification calculation
+// Loaded asynchronously in yielded batches and updated incrementally on every saveIsbnMetadata()
 let cachedMetadataIndex = null;
 let cachedMetadataIndexTimestamp = 0;
-const METADATA_INDEX_TTL_MS = 3000;
+let metadataIndexRefreshPromise = null;
+let metadataIndexVersion = 0;
+const METADATA_INDEX_TTL_MS = 300000; // 5 minutes stale-while-revalidate (incremental updates keep it fresh immediately)
+
+function buildMetadataSummary(meta) {
+  if (!meta) return null;
+  const hasS3 = Boolean(meta.s3Upload?.uploadedAt);
+  const isVerified = Boolean(
+    meta.s3Upload?.cloudVerified === true ||
+    (hasS3 && (meta.s3Upload?.fileCount >= 7 || meta.isComplete))
+  );
+  return {
+    isComplete: Boolean(meta.isComplete),
+    cloudVerified: isVerified,
+    s3Uploaded: hasS3,
+    s3FolderUri: meta.s3Upload?.s3FolderUri || null,
+    fileCount: meta.s3Upload?.fileCount || 0,
+    lotNumber: meta.lotNumber || '',
+    boxNumber: meta.boxNumber || ''
+  };
+}
+
+function updateMetadataIndexEntry(cleanIsbn, meta) {
+  if (!cleanIsbn || !meta) return;
+  if (cachedMetadataIndex) {
+    const summary = buildMetadataSummary(meta);
+    if (summary) {
+      cachedMetadataIndex.set(cleanIsbn, summary);
+    }
+  }
+  metadataIndexVersion++;
+  if (typeof invalidateBoxesListResponseCache === 'function') {
+    invalidateBoxesListResponseCache();
+  }
+}
 
 function invalidateMetadataIndex() {
-  cachedMetadataIndex = null;
+  // Mark stale for background refresh rather than dropping warm cache & stalling requests
   cachedMetadataIndexTimestamp = 0;
+  metadataIndexVersion++;
+  if (typeof invalidateBoxesListResponseCache === 'function') {
+    invalidateBoxesListResponseCache();
+  }
+  refreshMetadataIndexAsync().catch(() => {});
+}
+
+async function refreshMetadataIndexAsync() {
+  if (metadataIndexRefreshPromise) {
+    return metadataIndexRefreshPromise;
+  }
+
+  metadataIndexRefreshPromise = (async () => {
+    const map = new Map();
+    const candidateMetaDirs = [];
+    if (config.storagePath) {
+      candidateMetaDirs.push(path.join(config.storagePath, '.metadata'));
+      candidateMetaDirs.push(path.join(path.dirname(config.storagePath), '.metadata'));
+    }
+    if (config.clientProfiles) {
+      for (const p of Object.values(config.clientProfiles)) {
+        if (p.storagePath) {
+          candidateMetaDirs.push(path.join(p.storagePath, '.metadata'));
+        }
+      }
+    }
+
+    const seenDirs = new Set();
+    const BATCH_SIZE = 48;
+
+    for (const dir of candidateMetaDirs) {
+      if (!dir || seenDirs.has(dir) || !fs.existsSync(dir)) continue;
+      seenDirs.add(dir);
+      try {
+        const files = await fs.readdir(dir);
+        const jsonFiles = files.filter(f => f.endsWith('.json') && !f.startsWith('.'));
+        for (let i = 0; i < jsonFiles.length; i += BATCH_SIZE) {
+          const batch = jsonFiles.slice(i, i + BATCH_SIZE);
+          await Promise.all(batch.map(async (f) => {
+            const cleanIsbn = f.slice(0, -5);
+            if (map.has(cleanIsbn)) return;
+            try {
+              const raw = await fs.promises.readFile(path.join(dir, f), 'utf8');
+              const meta = JSON.parse(raw);
+              const summary = buildMetadataSummary(meta);
+              if (summary) map.set(cleanIsbn, summary);
+            } catch (e) {}
+          }));
+          await new Promise(r => setImmediate(r));
+        }
+      } catch (e) {}
+    }
+
+    cachedMetadataIndex = map;
+    cachedMetadataIndexTimestamp = Date.now();
+    metadataIndexVersion++;
+    if (typeof invalidateBoxesListResponseCache === 'function') {
+      invalidateBoxesListResponseCache();
+    }
+    return map;
+  })().finally(() => {
+    metadataIndexRefreshPromise = null;
+  });
+
+  return metadataIndexRefreshPromise;
 }
 
 function getMetadataIndex() {
   const now = Date.now();
-  if (cachedMetadataIndex && (now - cachedMetadataIndexTimestamp) < METADATA_INDEX_TTL_MS) {
+  if (cachedMetadataIndex) {
+    if ((now - cachedMetadataIndexTimestamp) >= METADATA_INDEX_TTL_MS && !metadataIndexRefreshPromise) {
+      refreshMetadataIndexAsync().catch(() => {});
+    }
     return cachedMetadataIndex;
   }
+  // Never block the event loop synchronously; trigger async load and return empty Map until ready
+  refreshMetadataIndexAsync().catch(() => {});
+  return new Map();
+}
 
-  const map = new Map();
-
-  const candidateMetaDirs = [];
-  if (config.storagePath) {
-    candidateMetaDirs.push(path.join(config.storagePath, '.metadata'));
-    candidateMetaDirs.push(path.join(path.dirname(config.storagePath), '.metadata'));
-  }
-  if (config.clientProfiles) {
-    for (const p of Object.values(config.clientProfiles)) {
-      if (p.storagePath) {
-        candidateMetaDirs.push(path.join(p.storagePath, '.metadata'));
-      }
+async function getMetadataIndexAsync() {
+  const now = Date.now();
+  if (cachedMetadataIndex) {
+    if ((now - cachedMetadataIndexTimestamp) >= METADATA_INDEX_TTL_MS && !metadataIndexRefreshPromise) {
+      refreshMetadataIndexAsync().catch(() => {});
     }
+    return cachedMetadataIndex;
   }
-
-  const seenDirs = new Set();
-  for (const dir of candidateMetaDirs) {
-    if (!dir || seenDirs.has(dir) || !fs.existsSync(dir)) continue;
-    seenDirs.add(dir);
-    try {
-      const files = fs.readdirSync(dir);
-      for (const f of files) {
-        if (!f.endsWith('.json')) continue;
-        const cleanIsbn = f.replace(/\.json$/i, '');
-        if (map.has(cleanIsbn)) continue;
-        try {
-          const meta = fs.readJsonSync(path.join(dir, f));
-          if (meta) {
-            const hasS3 = Boolean(meta.s3Upload?.uploadedAt);
-            const isVerified = Boolean(
-              meta.s3Upload?.cloudVerified === true ||
-              (hasS3 && (meta.s3Upload?.fileCount >= 7 || meta.isComplete))
-            );
-            map.set(cleanIsbn, {
-              isComplete: Boolean(meta.isComplete),
-              cloudVerified: isVerified,
-              s3Uploaded: hasS3,
-              s3FolderUri: meta.s3Upload?.s3FolderUri || null,
-              fileCount: meta.s3Upload?.fileCount || 0,
-              lotNumber: meta.lotNumber || '',
-              boxNumber: meta.boxNumber || ''
-            });
-          }
-        } catch (e) {}
-      }
-    } catch (e) {}
-  }
-
-  cachedMetadataIndex = map;
-  cachedMetadataIndexTimestamp = now;
-  return map;
+  return await refreshMetadataIndexAsync();
 }
 
 async function saveIsbnMetadata(cleanIsbn, metadata) {
@@ -1766,7 +1955,7 @@ async function saveIsbnMetadata(cleanIsbn, metadata) {
       try { await fs.remove(legacyPath); } catch (e) {}
     }
   }
-  invalidateMetadataIndex();
+  updateMetadataIndexEntry(cleanIsbn, metadata);
   return metadata;
 }
 
@@ -1774,13 +1963,18 @@ async function saveIsbnMetadata(cleanIsbn, metadata) {
 async function migrateAllLegacyMetadata() {
   try {
     if (!fs.existsSync(config.storagePath)) return;
-    const entries = await fs.readdir(config.storagePath);
+    const entries = await fs.readdir(config.storagePath, { withFileTypes: true });
     let migratedCount = 0;
-    for (const entry of entries) {
+    let processed = 0;
+    for (const dirent of entries) {
+      processed++;
+      if (processed % 50 === 0) {
+        await new Promise(r => setImmediate(r));
+      }
+      if (!dirent.isDirectory()) continue;
+      const entry = dirent.name;
       if (entry.startsWith('.') || entry.startsWith('_')) continue;
       const folderPath = path.join(config.storagePath, entry);
-      const stat = await fs.stat(folderPath).catch(() => null);
-      if (!stat || !stat.isDirectory()) continue;
 
       const legacyMetaPath = path.join(folderPath, 'metadata.json');
       if (fs.existsSync(legacyMetaPath)) {
@@ -1789,6 +1983,7 @@ async function migrateAllLegacyMetadata() {
           const newPath = getMetadataPath(entry);
           await fs.writeJson(newPath, data, { spaces: 2 });
           await fs.remove(legacyMetaPath);
+          updateMetadataIndexEntry(entry, data);
           migratedCount++;
         } catch (err) {
           console.warn(`[Metadata Cleanup] Failed for ${entry}:`, err.message);
@@ -1821,13 +2016,53 @@ let currentSession = {
 // Connected Server-Sent Events (SSE) clients
 const sseClients = new Set();
 
+function sanitizeShotForBroadcast(shotInfo) {
+  if (!shotInfo || typeof shotInfo !== 'object') return shotInfo;
+  if (typeof shotInfo.previewDataUrl === 'string' && shotInfo.previewDataUrl.startsWith('data:')) {
+    const { previewDataUrl, ...rest } = shotInfo;
+    return rest;
+  }
+  return shotInfo;
+}
+
+function sanitizeSessionForBroadcast(session) {
+  if (!session || typeof session !== 'object') return session;
+  const cleanShots = {};
+  if (session.shots && typeof session.shots === 'object') {
+    for (const [k, v] of Object.entries(session.shots)) {
+      cleanShots[k] = sanitizeShotForBroadcast(v);
+    }
+  }
+  return {
+    ...session,
+    shots: cleanShots
+  };
+}
+
+const LIGHTWEIGHT_SSE_TYPES = new Set([
+  'PEER_CONNECTED',
+  'PEER_BOXES_SYNCED',
+  'MANIFEST_UPDATED',
+  'S3_AUTO_UPLOADED',
+  'PEER_SYNC_TOGGLED',
+  'CLIENT_SWITCHED'
+]);
+
 function broadcastSession(type, extra = {}) {
-  const payload = JSON.stringify({
-    type,
-    session: currentSession,
-    ...extra,
-    timestamp: Date.now()
-  });
+  if (sseClients.size === 0) return;
+  const cleanExtra = { ...extra };
+  if (cleanExtra.shotInfo) {
+    cleanExtra.shotInfo = sanitizeShotForBroadcast(cleanExtra.shotInfo);
+  }
+  if (cleanExtra.session) {
+    cleanExtra.session = sanitizeSessionForBroadcast(cleanExtra.session);
+  }
+
+  const envelope = LIGHTWEIGHT_SSE_TYPES.has(type)
+    ? { type, ...cleanExtra, timestamp: Date.now() }
+    : { type, session: sanitizeSessionForBroadcast(currentSession), ...cleanExtra, timestamp: Date.now() };
+
+  const payload = JSON.stringify(envelope);
 
   for (const client of sseClients) {
     try {
@@ -1838,8 +2073,14 @@ function broadcastSession(type, extra = {}) {
   }
 }
 
-// Helper to get local network IPv4 addresses
+// Helper to get local network IPv4 addresses (cached 30s to avoid slow Windows interface queries on every poll)
+var cachedNetworkIps = null;
+var cachedNetworkIpsAt = 0;
 function getNetworkIps() {
+  const now = Date.now();
+  if (cachedNetworkIps && (now - cachedNetworkIpsAt) < 30000) {
+    return cachedNetworkIps;
+  }
   const interfaces = os.networkInterfaces();
   const addresses = [];
   for (const name of Object.keys(interfaces)) {
@@ -1849,6 +2090,8 @@ function getNetworkIps() {
       }
     }
   }
+  cachedNetworkIps = addresses;
+  cachedNetworkIpsAt = now;
   return addresses;
 }
 
@@ -1856,6 +2099,15 @@ function getNetworkIps() {
 app.use(cors());
 app.use(express.json({ limit: '60mb' }));
 app.use(express.urlencoded({ limit: '60mb', extended: true }));
+app.use((err, req, res, next) => {
+  if (err && (err.type === 'entity.too.large' || err.status === 413)) {
+    return res.status(413).json({ error: 'Image payload too large for server limit (60MB).' });
+  }
+  if (err && err.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Invalid JSON request payload.' });
+  }
+  next(err);
+});
 
 
 // -------------------------------------------------------------
@@ -2151,7 +2403,7 @@ app.get('/api/session/stream', (req, res) => {
     'Access-Control-Allow-Origin': '*'
   });
 
-  res.write(`data: ${JSON.stringify({ type: 'CONNECTED', session: currentSession, timestamp: Date.now() })}\n\n`);
+  res.write(`data: ${JSON.stringify({ type: 'CONNECTED', session: sanitizeSessionForBroadcast(currentSession), timestamp: Date.now() })}\n\n`);
   sseClients.add(res);
 
   const heartbeat = setInterval(() => {
@@ -2231,8 +2483,22 @@ app.post('/api/capture/discard', async (req, res) => {
 // -------------------------------------------------------------
 // Manifest Import & Validation Endpoints
 // -------------------------------------------------------------
+app.get('/api/manifest/summary', (req, res) => {
+  res.json(getManifestSummaryPayload());
+});
+
 app.get('/api/manifest', (req, res) => {
-  res.json(manifestData);
+  const { jsonBuf, gzipBuf } = getManifestResponseBuffers();
+  const acceptEncoding = String(req.headers['accept-encoding'] || '');
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Vary', 'Accept-Encoding');
+  if (gzipBuf && acceptEncoding.includes('gzip')) {
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Content-Length', gzipBuf.length);
+    return res.end(gzipBuf);
+  }
+  res.setHeader('Content-Length', jsonBuf.length);
+  return res.end(jsonBuf);
 });
 
 app.post('/api/manifest/import', async (req, res) => {
@@ -2360,7 +2626,7 @@ app.post('/api/manifest/import', async (req, res) => {
 
     // Run self-heal and peer manifest replication asynchronously so HTTP response is immediate
     setImmediate(() => {
-      selfHealAllMetadataWithManifest().catch(() => {});
+      selfHealAllMetadataWithManifest(true).catch(() => {});
       if (!req.body.isReplication) {
         const peers = getAllTargetPeers();
         Promise.allSettled(
@@ -2505,14 +2771,21 @@ app.get('/api/health', (req, res) => {
   });
 });
 
-app.get('/api/system/status', (req, res) => {
-  let proofCount = 0;
-  try {
-    if (fs.existsSync(config.storagePath)) {
-      const entries = fs.readdirSync(config.storagePath, { withFileTypes: true });
-      proofCount = entries.filter(e => e.isDirectory()).length;
-    }
-  } catch (e) {}
+let cachedProofCount = { path: '', count: 0, timestamp: 0 };
+app.get('/api/system/status', async (req, res) => {
+  let proofCount = cachedProofCount.count;
+  const now = Date.now();
+  if (cachedProofCount.path !== config.storagePath || (now - cachedProofCount.timestamp) > 10000) {
+    try {
+      if (fs.existsSync(config.storagePath)) {
+        const entries = await fs.readdir(config.storagePath, { withFileTypes: true });
+        proofCount = entries.filter(e => e.isDirectory() && !e.name.startsWith('.') && !e.name.startsWith('_')).length;
+      } else {
+        proofCount = 0;
+      }
+      cachedProofCount = { path: config.storagePath, count: proofCount, timestamp: now };
+    } catch (e) {}
+  }
 
   const ips = getNetworkIps();
   const primaryIp = ips[0]?.address || 'localhost';
@@ -3348,26 +3621,40 @@ async function processS3Queue(forceUpload = false) {
 }
 
 // Helper: Get all journal folders across active storage path, all client profiles, and legacy root directory
-async function getAllCandidateJournalFolders() {
+async function getAllCandidateJournalFolders(allowedClients = null) {
   const folderMap = new Map(); // entryName -> fullFolderPath
   const reservedNames = new Set(['mustang', 'jaguar', '_boxes', '.metadata', 'storage', '.backups']);
+  const seenRoots = new Set();
 
   const scanRoot = async (rootDir) => {
-    if (!rootDir || !fs.existsSync(rootDir)) return;
+    if (!rootDir) return;
+    const normRoot = path.normalize(rootDir).toLowerCase();
+    if (seenRoots.has(normRoot) || !fs.existsSync(rootDir)) return;
+    seenRoots.add(normRoot);
     try {
-      const entries = await fs.readdir(rootDir);
-      for (const entry of entries) {
+      const entries = await fs.readdir(rootDir, { withFileTypes: true });
+      for (const dirent of entries) {
+        if (!dirent.isDirectory()) continue;
+        const entry = dirent.name;
         if (entry.startsWith('.') || entry.startsWith('_')) continue;
         if (reservedNames.has(entry.toLowerCase())) continue;
         if (folderMap.has(entry)) continue;
-        const fullPath = path.join(rootDir, entry);
-        const stat = await fs.stat(fullPath).catch(() => null);
-        if (stat && stat.isDirectory()) {
-          folderMap.set(entry, fullPath);
-        }
+        folderMap.set(entry, path.join(rootDir, entry));
       }
     } catch (e) {}
   };
+
+  if (Array.isArray(allowedClients) && allowedClients.length > 0) {
+    for (const clientKey of allowedClients) {
+      const p = config.clientProfiles?.[clientKey];
+      if (p?.storagePath) {
+        await scanRoot(p.storagePath);
+      } else if (process.platform === 'win32') {
+        await scanRoot(`C:\\Journal_Proofs\\${clientKey}`);
+      }
+    }
+    return folderMap;
+  }
 
   await scanRoot(config.storagePath);
 
@@ -3404,31 +3691,43 @@ async function scanAllPendingJournalsForS3(forceAll = false, manualTrigger = fal
   isScanningS3 = true;
   try {
     const clientKeys = config.clientProfiles ? Object.keys(config.clientProfiles) : ['Jaguar', 'Mustang'];
-    const anyClientConfigured = clientKeys.some(c => {
+    const enabledClients = clientKeys.filter(c => {
       const cEff = getEffectiveS3Config({ forceUpload: forceAll, manualTrigger }, c);
       return cEff.isConfigured && (cEff.s3Enabled || manualTrigger || forceAll);
     });
 
-    if (!anyClientConfigured) {
+    if (enabledClients.length === 0) {
       return { eligible: false, message: 'S3 credentials not configured for any client. Please check AWS Bucket and Access Keys in Settings.' };
     }
 
-    const folderMap = await getAllCandidateJournalFolders();
+    // Only scan storage roots for clients that actually have S3 enabled (avoids scanning thousands of disabled-client folders every minute)
+    const folderMap = await getAllCandidateJournalFolders((manualTrigger || forceAll) ? null : enabledClients);
     if (folderMap.size === 0) {
       return { eligible: true, queued: 0, totalQueueSize: s3SyncQueue.size };
     }
 
-    // Sort candidate entries newest first so newly taken journals are uploaded first without delay
-    const folderEntries = Array.from(folderMap.entries());
-    folderEntries.sort((a, b) => {
-      try {
-        const statA = fs.statSync(a[1]);
-        const statB = fs.statSync(b[1]);
-        return (statB.mtimeMs || 0) - (statA.mtimeMs || 0);
-      } catch (e) {
-        return 0;
-      }
-    });
+    // Pre-stat directory mtimes asynchronously in yielded batches (avoids 150,000+ sync fs.statSync calls inside Array.sort)
+    const rawEntries = Array.from(folderMap.entries());
+    const entriesWithMtime = [];
+    const STAT_BATCH = 64;
+    for (let i = 0; i < rawEntries.length; i += STAT_BATCH) {
+      const batch = rawEntries.slice(i, i + STAT_BATCH);
+      const stated = await Promise.all(
+        batch.map(async ([entry, folderPath]) => {
+          try {
+            const st = await fs.promises.stat(folderPath);
+            return [entry, folderPath, st.mtimeMs || 0];
+          } catch (e) {
+            return [entry, folderPath, 0];
+          }
+        })
+      );
+      entriesWithMtime.push(...stated);
+      await new Promise(r => setImmediate(r));
+    }
+
+    entriesWithMtime.sort((a, b) => b[2] - a[2]);
+    const folderEntries = entriesWithMtime.map(([entry, folderPath]) => [entry, folderPath]);
 
     let queuedCount = 0;
     let processedIdx = 0;
@@ -4825,38 +5124,52 @@ async function generateJaguarQcExport({ targetLot = 'Lot-159J', scope = 'capture
  * Automatically generates and saves Arun's Pre-Processing Inventory Report (.xlsx)
  * to disk and logs the generation record in the SQLite database.
  */
+const activeAutoReportBuilds = new Map();
+
 async function autoGenerateArunInventoryReport(lotNumber, client = 'Jaguar', triggerReason = 'auto_inspection_save') {
   const cleanLot = String(lotNumber || '').trim() || 'Lot-160J';
-  const safeLot = cleanLot.replace(/[^a-zA-Z0-9_-]/g, '_');
-  const reportsDir = getDbInfo().reportsDir;
-  fs.ensureDirSync(reportsDir);
+  const lockKey = `${client}::${cleanLot}`;
+  if (activeAutoReportBuilds.has(lockKey)) {
+    return await activeAutoReportBuilds.get(lockKey);
+  }
 
-  const qcResult = await generateJaguarQcExport({
-    targetLot: cleanLot,
-    scope: 'full',
-    client
+  const buildPromise = (async () => {
+    const safeLot = cleanLot.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const reportsDir = getDbInfo().reportsDir;
+    fs.ensureDirSync(reportsDir);
+
+    const qcResult = await generateJaguarQcExport({
+      targetLot: cleanLot,
+      scope: 'full',
+      client
+    });
+
+    const filename = `${safeLot}_Arun_PreProcessing_Inventory_Report.xlsx`;
+    const filePath = path.join(reportsDir, filename);
+    const buffer = await writeXlsxWorkbookAsync(qcResult.wb);
+    await fs.writeFile(filePath, buffer);
+
+    const record = recordGeneratedReport({
+      lotNumber: cleanLot,
+      client,
+      filename,
+      filePath,
+      totalBooks: qcResult.totalCount,
+      inspectedCount: qcResult.inspectedCount,
+      okForScanningCount: qcResult.okCount,
+      heldRejectedCount: qcResult.heldRejectedCount,
+      pendingCount: qcResult.pendingCount,
+      triggerReason
+    });
+
+    console.log(`[Auto Report] Generated Arun Inventory Report: ${filename} (${qcResult.inspectedCount}/${qcResult.totalCount} inspected, ${qcResult.okCount} OK)`);
+    return record;
+  })().finally(() => {
+    activeAutoReportBuilds.delete(lockKey);
   });
 
-  const filename = `${safeLot}_Arun_PreProcessing_Inventory_Report.xlsx`;
-  const filePath = path.join(reportsDir, filename);
-  const buffer = XLSX.write(qcResult.wb, { type: 'buffer', bookType: 'xlsx' });
-  await fs.writeFile(filePath, buffer);
-
-  const record = recordGeneratedReport({
-    lotNumber: cleanLot,
-    client,
-    filename,
-    filePath,
-    totalBooks: qcResult.totalCount,
-    inspectedCount: qcResult.inspectedCount,
-    okForScanningCount: qcResult.okCount,
-    heldRejectedCount: qcResult.heldRejectedCount,
-    pendingCount: qcResult.pendingCount,
-    triggerReason
-  });
-
-  console.log(`[Auto Report] Generated Arun Inventory Report: ${filename} (${qcResult.inspectedCount}/${qcResult.totalCount} inspected, ${qcResult.okCount} OK)`);
-  return record;
+  activeAutoReportBuilds.set(lockKey, buildPromise);
+  return await buildPromise;
 }
 
 // -------------------------------------------------------------
@@ -5178,7 +5491,7 @@ app.get(['/api/s3/export-delivery-certificate', '/api/s3/export-qc-report'], asy
       });
 
       if (requestedFormat === 'xlsx') {
-        const buffer = XLSX.write(qcResult.wb, { type: 'buffer', bookType: 'xlsx' });
+        const buffer = await writeXlsxWorkbookAsync(qcResult.wb);
         const filename = `${qcResult.filenameBase}.xlsx`;
         res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
         res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
@@ -5487,13 +5800,18 @@ function scanBoxesDirForMatch(boxesBaseDir, normLot, boxNumber) {
   return null;
 }
 
-let cachedDiskBoxesIndex = null;
-let cachedDiskBoxesTimestamp = 0;
-const DISK_BOXES_CACHE_TTL_MS = 3000;
+var cachedDiskBoxesIndex = null;
+var cachedDiskBoxesTimestamp = 0;
+var diskBoxesRefreshPromise = null;
+var boxesIndexVersion = 0;
+const DISK_BOXES_CACHE_TTL_MS = 60000; // 60s stale-while-revalidate (incremental updates keep it immediately fresh)
 
 function invalidateBoxesDiskCache() {
-  cachedDiskBoxesIndex = null;
+  // Mark stale for async background refresh instead of blocking next request with 1,745 sync disk scans
   cachedDiskBoxesTimestamp = 0;
+  boxesIndexVersion++;
+  invalidateBoxesListResponseCache();
+  refreshDiskBoxesIndexAsync().catch(() => {});
 }
 
 function getPreferredClientStorageForLot(lotNumber) {
@@ -5502,83 +5820,236 @@ function getPreferredClientStorageForLot(lotNumber) {
   return config.clientProfiles?.[targetClient]?.storagePath || config.storagePath;
 }
 
-function getCachedDiskBoxesIndex() {
-  const now = Date.now();
-  if (cachedDiskBoxesIndex && (now - cachedDiskBoxesTimestamp) < DISK_BOXES_CACHE_TTL_MS) {
-    return cachedDiskBoxesIndex;
+function shouldReplaceDiskBoxRecord(existing, candidate) {
+  if (!existing) return true;
+  const expectedStorage = getPreferredClientStorageForLot(candidate.entryLot);
+  const expectedBoxesDir = expectedStorage ? path.normalize(path.join(expectedStorage, '_boxes')).toLowerCase() : '';
+  const existingIsPreferred = expectedBoxesDir && path.normalize(path.dirname(existing.boxDir)).toLowerCase() === expectedBoxesDir;
+  const candidateIsPreferred = expectedBoxesDir && path.normalize(path.dirname(candidate.boxDir)).toLowerCase() === expectedBoxesDir;
+  if (candidateIsPreferred !== existingIsPreferred) {
+    return candidateIsPreferred;
+  }
+  const existingCount = (existing.boxShots.hasBoxShot ? 1 : 0) + (existing.boxShots.hasUnboxShot ? 1 : 0);
+  const candidateCount = (candidate.boxShots.hasBoxShot ? 1 : 0) + (candidate.boxShots.hasUnboxShot ? 1 : 0);
+  if (candidateCount !== existingCount) {
+    return candidateCount > existingCount;
+  }
+  return candidate.freshnessMs > existing.freshnessMs;
+}
+
+function updateBoxInDiskCache(lotNumber, boxNumber, boxDir = null) {
+  const key = getBoxKey(lotNumber, boxNumber);
+  if (!key) {
+    invalidateBoxesDiskCache();
+    return;
+  }
+  if (!cachedDiskBoxesIndex) {
+    boxesIndexVersion++;
+    invalidateBoxesListResponseCache();
+    refreshDiskBoxesIndexAsync().catch(() => {});
+    return;
   }
 
-  const byExactKey = new Map();
-  const byLotAndStrip = new Map();
+  const parsed = parseBoxKey(key);
+  const entryLot = parsed ? parsed.lotNumber : (lotNumber || 'Unassigned');
+  const entryBox = parsed ? parsed.boxNumber : String(boxNumber);
+  const normLot = normalizeLotString(entryLot);
+  const stripBox = stripBoxForIndex(entryBox);
+  const lotStripKey = stripBox ? `${normLot}__${stripBox}` : null;
 
-  const shouldReplaceRecord = (existing, candidate) => {
-    if (!existing) return true;
-    // Prefer the record stored in the expected client's storage directory
-    const expectedStorage = getPreferredClientStorageForLot(candidate.entryLot);
-    const expectedBoxesDir = expectedStorage ? path.normalize(path.join(expectedStorage, '_boxes')).toLowerCase() : '';
-    const existingIsPreferred = expectedBoxesDir && path.normalize(path.dirname(existing.boxDir)).toLowerCase() === expectedBoxesDir;
-    const candidateIsPreferred = expectedBoxesDir && path.normalize(path.dirname(candidate.boxDir)).toLowerCase() === expectedBoxesDir;
-    if (candidateIsPreferred !== existingIsPreferred) {
-      return candidateIsPreferred;
+  const targetDir = boxDir || path.join(getPreferredClientStorageForLot(entryLot), '_boxes', key);
+  const boxShots = fs.existsSync(targetDir) ? getBoxShotsFromDir(targetDir) : { hasBoxShot: false, hasUnboxShot: false };
+
+  if (boxShots.hasBoxShot || boxShots.hasUnboxShot) {
+    const record = {
+      entry: key,
+      entryLot,
+      entryBox,
+      boxDir: targetDir,
+      boxShots,
+      freshnessMs: getBoxDirFreshnessMs(targetDir, boxShots)
+    };
+    cachedDiskBoxesIndex.byExactKey.set(key, record);
+    if (lotStripKey) {
+      cachedDiskBoxesIndex.byLotAndStrip.set(lotStripKey, record);
     }
-    // Otherwise prefer the record with more shots or newer timestamp
-    const existingCount = (existing.boxShots.hasBoxShot ? 1 : 0) + (existing.boxShots.hasUnboxShot ? 1 : 0);
-    const candidateCount = (candidate.boxShots.hasBoxShot ? 1 : 0) + (candidate.boxShots.hasUnboxShot ? 1 : 0);
-    if (candidateCount !== existingCount) {
-      return candidateCount > existingCount;
+  } else {
+    cachedDiskBoxesIndex.byExactKey.delete(key);
+    if (lotStripKey) {
+      const existing = cachedDiskBoxesIndex.byLotAndStrip.get(lotStripKey);
+      if (existing && existing.entry === key) {
+        cachedDiskBoxesIndex.byLotAndStrip.delete(lotStripKey);
+      }
     }
-    return candidate.freshnessMs > existing.freshnessMs;
+  }
+
+  boxesIndexVersion++;
+  invalidateBoxesListResponseCache();
+}
+
+async function getBoxShotsFromDirAsync(boxDir) {
+  if (!boxDir) {
+    return { boxKey: null, hasBoxShot: false, hasUnboxShot: false, hasBoxAShot: false, hasBoxBShot: false, boxShotUrl: null, unboxShotUrl: null, boxMeta: null };
+  }
+  let files = [];
+  try {
+    files = await fs.promises.readdir(boxDir);
+  } catch (e) {
+    return { boxKey: null, hasBoxShot: false, hasUnboxShot: false, hasBoxAShot: false, hasBoxBShot: false, boxShotUrl: null, unboxShotUrl: null, boxMeta: null };
+  }
+
+  const isValidAsync = async (fname) => {
+    if (!fname || !files.includes(fname)) return false;
+    try {
+      const st = await fs.promises.stat(path.join(boxDir, fname));
+      return st.isFile() && st.size > 1024;
+    } catch (e) {
+      return false;
+    }
   };
 
-  const candidateDirs = getAllCandidateBoxesDirs();
-  for (const bDir of candidateDirs) {
-    if (!fs.existsSync(bDir)) continue;
+  let shot1File = null;
+  if (await isValidAsync('shot_1_box_a.jpg')) shot1File = 'shot_1_box_a.jpg';
+  else if (await isValidAsync('shot_1_box.jpg')) shot1File = 'shot_1_box.jpg';
+  else shot1File = findShotFileInFolder(boxDir, 1, 'shot_1', files);
+
+  let shot2File = null;
+  if (await isValidAsync('shot_2_box_b.jpg')) shot2File = 'shot_2_box_b.jpg';
+  else if (await isValidAsync('shot_2_unbox.jpg')) shot2File = 'shot_2_unbox.jpg';
+  else shot2File = findShotFileInFolder(boxDir, 2, 'shot_2', files);
+
+  const hasBoxShot = Boolean(shot1File);
+  const hasUnboxShot = Boolean(shot2File);
+
+  let boxMeta = null;
+  if ((hasBoxShot || hasUnboxShot) && files.includes('box_meta.json')) {
     try {
-      const entries = fs.readdirSync(bDir);
-      for (const entry of entries) {
-        const parsed = parseBoxKey(entry);
-        if (parsed) {
-          const entryLot = parsed.lotNumber;
-          const entryBox = parsed.boxNumber;
-          const boxDir = path.join(bDir, entry);
-          const boxShots = getBoxShotsFromDir(boxDir);
-          if (boxShots.hasBoxShot || boxShots.hasUnboxShot) {
-            const record = {
-              entry,
-              entryLot,
-              entryBox,
-              boxDir,
-              boxShots,
-              freshnessMs: getBoxDirFreshnessMs(boxDir, boxShots)
-            };
-            if (shouldReplaceRecord(byExactKey.get(entry), record)) {
-              byExactKey.set(entry, record);
+      const raw = await fs.promises.readFile(path.join(boxDir, 'box_meta.json'), 'utf8');
+      boxMeta = JSON.parse(raw);
+    } catch (e) {}
+  }
+
+  const key = path.basename(boxDir);
+  return {
+    boxKey: key,
+    hasBoxShot,
+    hasBoxAShot: hasBoxShot,
+    hasUnboxShot,
+    hasBoxBShot: hasUnboxShot,
+    boxShotUrl: hasBoxShot ? `/proofs/_boxes/${encodeURIComponent(key)}/${encodeURIComponent(shot1File)}` : null,
+    unboxShotUrl: hasUnboxShot ? `/proofs/_boxes/${encodeURIComponent(key)}/${encodeURIComponent(shot2File)}` : null,
+    boxMeta
+  };
+}
+
+async function refreshDiskBoxesIndexAsync() {
+  if (diskBoxesRefreshPromise) {
+    return diskBoxesRefreshPromise;
+  }
+
+  diskBoxesRefreshPromise = (async () => {
+    const byExactKey = new Map();
+    const byLotAndStrip = new Map();
+
+    const candidateDirs = getAllCandidateBoxesDirs();
+    const BATCH_SIZE = 32;
+
+    for (const bDir of candidateDirs) {
+      if (!fs.existsSync(bDir)) continue;
+      try {
+        const entries = await fs.promises.readdir(bDir);
+        for (let i = 0; i < entries.length; i += BATCH_SIZE) {
+          const batch = entries.slice(i, i + BATCH_SIZE);
+          const records = await Promise.all(
+            batch.map(async (entry) => {
+              const parsed = parseBoxKey(entry);
+              if (!parsed) return null;
+              const boxDir = path.join(bDir, entry);
+              const boxShots = await getBoxShotsFromDirAsync(boxDir);
+              if (!boxShots.hasBoxShot && !boxShots.hasUnboxShot) return null;
+              return {
+                entry,
+                entryLot: parsed.lotNumber,
+                entryBox: parsed.boxNumber,
+                boxDir,
+                boxShots,
+                freshnessMs: getBoxDirFreshnessMs(boxDir, boxShots)
+              };
+            })
+          );
+
+          for (const record of records) {
+            if (!record) continue;
+            if (shouldReplaceDiskBoxRecord(byExactKey.get(record.entry), record)) {
+              byExactKey.set(record.entry, record);
             }
-            const normLot = normalizeLotString(entryLot);
-            const stripBox = stripBoxForIndex(entryBox);
+            const normLot = normalizeLotString(record.entryLot);
+            const stripBox = stripBoxForIndex(record.entryBox);
             if (stripBox) {
               const lotStripKey = `${normLot}__${stripBox}`;
-              if (shouldReplaceRecord(byLotAndStrip.get(lotStripKey), record)) {
+              if (shouldReplaceDiskBoxRecord(byLotAndStrip.get(lotStripKey), record)) {
                 byLotAndStrip.set(lotStripKey, record);
               }
             }
           }
+          await new Promise(r => setImmediate(r));
         }
-      }
-    } catch (e) {}
-  }
+      } catch (e) {}
+    }
 
-  cachedDiskBoxesIndex = { byExactKey, byLotAndStrip };
-  cachedDiskBoxesTimestamp = now;
-  return cachedDiskBoxesIndex;
+    cachedDiskBoxesIndex = { byExactKey, byLotAndStrip };
+    cachedDiskBoxesTimestamp = Date.now();
+    boxesIndexVersion++;
+    invalidateBoxesListResponseCache();
+    return cachedDiskBoxesIndex;
+  })().finally(() => {
+    diskBoxesRefreshPromise = null;
+  });
+
+  return diskBoxesRefreshPromise;
+}
+
+async function getCachedDiskBoxesIndexAsync() {
+  const now = Date.now();
+  if (cachedDiskBoxesIndex) {
+    if ((now - cachedDiskBoxesTimestamp) >= DISK_BOXES_CACHE_TTL_MS && !diskBoxesRefreshPromise) {
+      refreshDiskBoxesIndexAsync().catch(() => {});
+    }
+    return cachedDiskBoxesIndex;
+  }
+  return await refreshDiskBoxesIndexAsync();
+}
+
+function getCachedDiskBoxesIndex() {
+  const now = Date.now();
+  if (cachedDiskBoxesIndex) {
+    if ((now - cachedDiskBoxesTimestamp) >= DISK_BOXES_CACHE_TTL_MS && !diskBoxesRefreshPromise) {
+      refreshDiskBoxesIndexAsync().catch(() => {});
+    }
+    return cachedDiskBoxesIndex;
+  }
+  // If index hasn't warmed yet, trigger async build and return empty maps so event loop never blocks synchronously
+  refreshDiskBoxesIndexAsync().catch(() => {});
+  return { byExactKey: new Map(), byLotAndStrip: new Map() };
 }
 
 // Strict Lot + Box resolver to locate the exact Box storage directory on disk (O(1) via cache).
 // NEVER falls back across different lots or to Unassigned for a real lot.
 function findBoxStorageDir(lotNumber, boxNumber) {
   if (!boxNumber || !canonicalizeBoxNumber(boxNumber)) return null;
-  const idx = getCachedDiskBoxesIndex();
   const directKey = getBoxKey(lotNumber, boxNumber);
+  if (!cachedDiskBoxesIndex) {
+    // Fast O(1) direct check while initial async box index is warming up
+    refreshDiskBoxesIndexAsync().catch(() => {});
+    if (directKey) {
+      for (const bDir of getAllCandidateBoxesDirs()) {
+        const cand = path.join(bDir, directKey);
+        if (fs.existsSync(cand) && dirHasBoxShots(cand)) return cand;
+      }
+    }
+    return null;
+  }
+  const idx = getCachedDiskBoxesIndex();
   if (directKey && idx.byExactKey.has(directKey)) {
     return idx.byExactKey.get(directKey).boxDir;
   }
@@ -5648,8 +6119,21 @@ function getBoxShots(lotNumber, boxNumber) {
   if (!boxNumber || !canonicalizeBoxNumber(boxNumber)) {
     return { boxKey: null, hasBoxShot: false, hasUnboxShot: false, hasBoxAShot: false, hasBoxBShot: false, boxShotUrl: null, unboxShotUrl: null, boxMeta: null };
   }
-  const idx = getCachedDiskBoxesIndex();
   const directKey = getBoxKey(lotNumber, boxNumber);
+  if (!cachedDiskBoxesIndex) {
+    refreshDiskBoxesIndexAsync().catch(() => {});
+    if (directKey) {
+      for (const bDir of getAllCandidateBoxesDirs()) {
+        const cand = path.join(bDir, directKey);
+        if (fs.existsSync(cand)) {
+          const shots = getBoxShotsFromDir(cand);
+          if (shots.hasBoxShot || shots.hasUnboxShot) return shots;
+        }
+      }
+    }
+    return { boxKey: directKey, hasBoxShot: false, hasUnboxShot: false, hasBoxAShot: false, hasBoxBShot: false, boxShotUrl: null, unboxShotUrl: null, boxMeta: null };
+  }
+  const idx = getCachedDiskBoxesIndex();
   if (directKey && idx.byExactKey.has(directKey)) {
     return idx.byExactKey.get(directKey).boxShots;
   }
@@ -5741,7 +6225,7 @@ async function saveBoxShotToFile(lotNumber, boxNumber, shotNumber, buffer, blurS
     } catch (e) {}
   }
 
-  invalidateBoxesDiskCache();
+  updateBoxInDiskCache(lotNumber, boxNumber, primaryBoxDir);
   return filename;
 }
 
@@ -5843,7 +6327,7 @@ async function pullSingleBoxShotsFromPeer(lotNumber, boxNumber) {
 
   const anyPulled = results.some(r => r.status === 'fulfilled' && r.value === true);
   if (anyPulled) {
-    invalidateBoxesDiskCache();
+    updateBoxInDiskCache(lotNumber, boxNumber, destBoxDir);
     return true;
   }
   return false;
@@ -6764,12 +7248,13 @@ app.post('/api/capture/save-shot', async (req, res) => {
 
     await saveIsbnMetadata(cleanIsbn, metadata);
 
+    const shotRelativeUrl = `/proofs/${encodeURIComponent(cleanIsbn)}/${encodeURIComponent(filename)}?t=${Date.now()}`;
     const newShotInfo = {
       filename,
       savedAt: new Date().toISOString(),
       type: shotDef.type,
       scope: shotDef.scope,
-      previewDataUrl: imageBase64,
+      previewDataUrl: shotRelativeUrl,
       blurScore
     };
 
@@ -7099,13 +7584,48 @@ app.get('/api/boxes/list', async (req, res) => {
   try {
     const isAll = req.query.all === 'true' || req.query.client === 'all';
     const includeItems = req.query.includeItems === 'true';
+    const boxesOnly = req.query.boxesOnly === 'true';
     const targetClient = isAll ? null : (req.query.client || config.activeClient);
-    const boxesMap = new Map();
 
-    // 1. Use fast cached _boxes index (0ms on cache hit, 3s TTL, invalidated on any box shot save/undo/sync)
-    const idx = getCachedDiskBoxesIndex();
-    // 2. Fast cached metadata index for completed & cloud verified book counts
-    const metaIndex = getMetadataIndex();
+    // 1. Use fast persistent async _boxes index (0ms on cache hit, never blocks event loop)
+    const idx = await getCachedDiskBoxesIndexAsync();
+
+    // Fast path for LAN Peer Sync (?boxesOnly=true): returns only physical boxes with shots in <1ms
+    if (boxesOnly) {
+      const peerBoxes = [];
+      for (const [entry, info] of idx.byExactKey.entries()) {
+        const { entryLot, entryBox, boxShots } = info;
+        if (!boxShots.hasBoxShot && !boxShots.hasUnboxShot) continue;
+        const itemClient = isJaguarLot(entryLot) ? 'Jaguar' : 'Mustang';
+        if (targetClient && itemClient.toLowerCase() !== targetClient.toLowerCase()) {
+          continue;
+        }
+        peerBoxes.push({
+          lotNumber: entryLot,
+          boxNumber: entryBox,
+          boxKey: entry,
+          hasBoxShot: boxShots.hasBoxShot,
+          hasUnboxShot: boxShots.hasUnboxShot,
+          boxShotUrl: boxShots.boxShotUrl,
+          unboxShotUrl: boxShots.unboxShotUrl,
+          boxMeta: boxShots.boxMeta || null
+        });
+      }
+      return res.json({ success: true, totalBoxes: peerBoxes.length, boxes: peerBoxes });
+    }
+
+    // 2. Fast persistent async metadata index for completed & cloud verified book counts
+    const metaIndex = await getMetadataIndexAsync();
+
+    // Return cached response immediately if nothing changed (0ms CPU on repeat UI polls)
+    const cacheKey = `${targetClient || 'ALL'}|${includeItems ? '1' : '0'}`;
+    const versionKey = `${manifestVersion}|${metadataIndexVersion}|${boxesIndexVersion}`;
+    const cachedResp = cachedBoxesListResponses.get(cacheKey);
+    if (cachedResp && cachedResp.versionKey === versionKey) {
+      return res.json(cachedResp.payload);
+    }
+
+    const boxesMap = new Map();
 
     // 3. Group manifest items into boxes in pure memory (0 disk calls per item)
     if (manifestData.items && manifestData.items.length > 0) {
@@ -7194,7 +7714,11 @@ app.get('/api/boxes/list', async (req, res) => {
     }
 
     const boxes = Array.from(boxesMap.values());
-    res.json({ success: true, totalBoxes: boxes.length, boxes });
+    const payload = { success: true, totalBoxes: boxes.length, boxes };
+    if (!includeItems) {
+      cachedBoxesListResponses.set(cacheKey, { versionKey, payload });
+    }
+    res.json(payload);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -7380,13 +7904,14 @@ async function syncAllBoxShotsFromPeer() {
 
   let totalSyncedCount = 0;
   try {
+    const localDiskIdx = await getCachedDiskBoxesIndexAsync();
     const peerResults = await Promise.allSettled(
       peers.map(async (peerAddr) => {
         try {
-          const peerUrl = `http://${peerAddr}/api/boxes/list?all=true`;
+          const peerUrl = `http://${peerAddr}/api/boxes/list?all=true&boxesOnly=true`;
           const res = await fetch(peerUrl, {
             headers: getLocalHeadersForPeer(),
-            signal: AbortSignal.timeout(3500)
+            signal: AbortSignal.timeout(4000)
           }).catch(() => null);
           if (!res) {
             markPeerFailure(peerAddr);
@@ -7401,87 +7926,103 @@ async function syncAllBoxShotsFromPeer() {
 
           const peerEntry = peerRegistry.get(peerAddr);
           let syncedCount = 0;
+          let processedIdx = 0;
           for (const b of peerBoxes) {
+            processedIdx++;
+            if (processedIdx % 50 === 0) {
+              await new Promise(r => setImmediate(r));
+            }
             if (!b.boxNumber || !canonicalizeBoxNumber(b.boxNumber)) continue;
             const canonicalKey = getBoxKey(b.lotNumber, b.boxNumber);
             if (!canonicalKey) continue;
+
+            // Fast 0-disk-I/O check against in-memory local box index
+            const localRec = localDiskIdx.byExactKey.get(canonicalKey);
+            const localShots = localRec?.boxShots || null;
+            const localMeta = localShots?.boxMeta || null;
+
+            const peerSavedAt1 = b.boxMeta?.shots?.[1]?.savedAt;
+            const localSavedAt1 = localMeta?.shots?.[1]?.savedAt;
+            const isNewer1 = Boolean(
+              parseTimestampMs(peerSavedAt1) > 0 &&
+              parseTimestampMs(localSavedAt1) > 0 &&
+              parseTimestampMs(peerSavedAt1) > parseTimestampMs(localSavedAt1) + 1000
+            );
+            const needShot1 = Boolean(
+              b.hasBoxShot &&
+              b.boxShotUrl &&
+              doesBoxUrlMatchLotAndBox(b.boxShotUrl, b.lotNumber, b.boxNumber, { allowBothUnassigned: true }) &&
+              (!localShots?.hasBoxShot || isNewer1)
+            );
+
+            const peerSavedAt2 = b.boxMeta?.shots?.[2]?.savedAt;
+            const localSavedAt2 = localMeta?.shots?.[2]?.savedAt;
+            const isNewer2 = Boolean(
+              parseTimestampMs(peerSavedAt2) > 0 &&
+              parseTimestampMs(localSavedAt2) > 0 &&
+              parseTimestampMs(peerSavedAt2) > parseTimestampMs(localSavedAt2) + 1000
+            );
+            const needShot2 = Boolean(
+              b.hasUnboxShot &&
+              b.unboxShotUrl &&
+              doesBoxUrlMatchLotAndBox(b.unboxShotUrl, b.lotNumber, b.boxNumber, { allowBothUnassigned: true }) &&
+              (!localShots?.hasUnboxShot || isNewer2)
+            );
+
+            if (!needShot1 && !needShot2) continue;
 
             const isJag = isJaguarLot(b.lotNumber);
             const targetClient = isJag ? 'Jaguar' : 'Mustang';
             const targetStorage = config.clientProfiles?.[targetClient]?.storagePath || config.storagePath;
             const boxDir = path.join(targetStorage, '_boxes', canonicalKey);
             const metaPath = path.join(boxDir, 'box_meta.json');
-            let localMeta = null;
-            try { if (fs.existsSync(metaPath)) localMeta = fs.readJsonSync(metaPath); } catch (e) {}
 
             let boxUpdated = false;
             let updatedShot1Meta = null;
             let updatedShot2Meta = null;
 
-            if (
-              b.hasBoxShot &&
-              b.boxShotUrl &&
-              doesBoxUrlMatchLotAndBox(b.boxShotUrl, b.lotNumber, b.boxNumber, { allowBothUnassigned: true })
-            ) {
+            if (needShot1) {
               const shot1Target = path.join(boxDir, 'shot_1_box_a.jpg');
-              const peerSavedAt = b.boxMeta?.shots?.[1]?.savedAt;
-              const localSavedAt = localMeta?.shots?.[1]?.savedAt;
-              const peerMs = parseTimestampMs(peerSavedAt);
-              const localMs = parseTimestampMs(localSavedAt);
-              const isNewer = Boolean(peerMs > 0 && localMs > 0 && peerMs > localMs + 1000);
-              if (!isValidImageFile(shot1Target) || isNewer) {
-                const s1Res = await fetch(`http://${peerAddr}${b.boxShotUrl}`, {
-                  headers: getLocalHeadersForPeer(),
-                  signal: AbortSignal.timeout(3500)
-                }).catch(() => null);
-                if (s1Res && s1Res.ok) {
-                  fs.ensureDirSync(boxDir);
-                  const bBuf1 = Buffer.from(await s1Res.arrayBuffer());
-                  if (bBuf1.length > 1024) {
-                    await fs.writeFile(shot1Target, bBuf1);
-                    updatedShot1Meta = b.boxMeta?.shots?.[1] || {
-                      filename: 'shot_1_box_a.jpg',
-                      savedAt: peerSavedAt || new Date().toISOString(),
-                      type: 'Box A',
-                      sourceStation: b.boxMeta?.sourceStation || peerEntry?.stationName || peerAddr.split(':')[0]
-                    };
-                    syncedCount++;
-                    boxUpdated = true;
-                  }
+              const s1Res = await fetch(`http://${peerAddr}${b.boxShotUrl}`, {
+                headers: getLocalHeadersForPeer(),
+                signal: AbortSignal.timeout(4000)
+              }).catch(() => null);
+              if (s1Res && s1Res.ok) {
+                await fs.ensureDir(boxDir);
+                const bBuf1 = Buffer.from(await s1Res.arrayBuffer());
+                if (bBuf1.length > 1024) {
+                  await fs.writeFile(shot1Target, bBuf1);
+                  updatedShot1Meta = b.boxMeta?.shots?.[1] || {
+                    filename: 'shot_1_box_a.jpg',
+                    savedAt: peerSavedAt1 || new Date().toISOString(),
+                    type: 'Box A',
+                    sourceStation: b.boxMeta?.sourceStation || peerEntry?.stationName || peerAddr.split(':')[0]
+                  };
+                  syncedCount++;
+                  boxUpdated = true;
                 }
               }
             }
 
-            if (
-              b.hasUnboxShot &&
-              b.unboxShotUrl &&
-              doesBoxUrlMatchLotAndBox(b.unboxShotUrl, b.lotNumber, b.boxNumber, { allowBothUnassigned: true })
-            ) {
+            if (needShot2) {
               const shot2Target = path.join(boxDir, 'shot_2_box_b.jpg');
-              const peerSavedAt = b.boxMeta?.shots?.[2]?.savedAt;
-              const localSavedAt = localMeta?.shots?.[2]?.savedAt;
-              const peerMs = parseTimestampMs(peerSavedAt);
-              const localMs = parseTimestampMs(localSavedAt);
-              const isNewer = Boolean(peerMs > 0 && localMs > 0 && peerMs > localMs + 1000);
-              if (!isValidImageFile(shot2Target) || isNewer) {
-                const s2Res = await fetch(`http://${peerAddr}${b.unboxShotUrl}`, {
-                  headers: getLocalHeadersForPeer(),
-                  signal: AbortSignal.timeout(3500)
-                }).catch(() => null);
-                if (s2Res && s2Res.ok) {
-                  fs.ensureDirSync(boxDir);
-                  const bBuf2 = Buffer.from(await s2Res.arrayBuffer());
-                  if (bBuf2.length > 1024) {
-                    await fs.writeFile(shot2Target, bBuf2);
-                    updatedShot2Meta = b.boxMeta?.shots?.[2] || {
-                      filename: 'shot_2_box_b.jpg',
-                      savedAt: peerSavedAt || new Date().toISOString(),
-                      type: 'Box B',
-                      sourceStation: b.boxMeta?.sourceStation || peerEntry?.stationName || peerAddr.split(':')[0]
-                    };
-                    syncedCount++;
-                    boxUpdated = true;
-                  }
+              const s2Res = await fetch(`http://${peerAddr}${b.unboxShotUrl}`, {
+                headers: getLocalHeadersForPeer(),
+                signal: AbortSignal.timeout(4000)
+              }).catch(() => null);
+              if (s2Res && s2Res.ok) {
+                await fs.ensureDir(boxDir);
+                const bBuf2 = Buffer.from(await s2Res.arrayBuffer());
+                if (bBuf2.length > 1024) {
+                  await fs.writeFile(shot2Target, bBuf2);
+                  updatedShot2Meta = b.boxMeta?.shots?.[2] || {
+                    filename: 'shot_2_box_b.jpg',
+                    savedAt: peerSavedAt2 || new Date().toISOString(),
+                    type: 'Box B',
+                    sourceStation: b.boxMeta?.sourceStation || peerEntry?.stationName || peerAddr.split(':')[0]
+                  };
+                  syncedCount++;
+                  boxUpdated = true;
                 }
               }
             }
@@ -7500,7 +8041,7 @@ async function syncAllBoxShotsFromPeer() {
                 shots: mergedShots
               };
               try { await fs.writeJson(metaPath, mergedMeta, { spaces: 2 }); } catch (e) {}
-              invalidateBoxesDiskCache();
+              updateBoxInDiskCache(b.lotNumber, b.boxNumber, boxDir);
               const matchingItems = getManifestItemsForBox(b.lotNumber, b.boxNumber);
               for (const item of matchingItems) {
                 const itemClean = sanitizeIsbn(item.isbn);
@@ -7612,7 +8153,7 @@ app.post('/api/boxes/undo-shot', async (req, res) => {
       });
     }
 
-    invalidateBoxesDiskCache();
+    updateBoxInDiskCache(lotNumber, boxNumber, targetBoxDir);
     const boxShots = getBoxShots(lotNumber, boxNumber);
 
     broadcastSession('BOX_SHOT_SAVED', {
@@ -7668,7 +8209,7 @@ async function replicateToPeer(shotData) {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...getLocalHeadersForPeer() },
           body: JSON.stringify({ ...shotData, isReplication: true }),
-          signal: AbortSignal.timeout(6000)
+          signal: AbortSignal.timeout(12000)
         });
         if (res.ok) {
           markPeerSuccess(peerAddr);
@@ -7700,7 +8241,7 @@ async function replicateBoxShotToPeer(boxShotData) {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...getLocalHeadersForPeer() },
           body: JSON.stringify({ ...boxShotData, client, sourceStation, isReplication: true }),
-          signal: AbortSignal.timeout(6000)
+          signal: AbortSignal.timeout(12000)
         });
         if (res.ok) {
           markPeerSuccess(peerAddr);
@@ -9566,22 +10107,17 @@ app.post('/api/inspections', async (req, res) => {
       station: body.station || config.watermarkStation || os.hostname() || 'Station-01'
     });
 
-    // Automatically regenerate Arun's Pre-Processing Inventory Report for this lot!
-    let autoReport = null;
-    try {
-      autoReport = await autoGenerateArunInventoryReport(
-        saved.lotNumber || 'Lot-160J',
-        saved.client || config.activeClient || 'Jaguar',
-        'auto_inspection_save'
-      );
-    } catch (repErr) {
-      console.warn('[Auto Report Warning]', repErr.message);
-    }
+    // Schedule non-blocking background report regeneration in worker thread so save responds immediately
+    scheduleAutoGenerateArunReport(
+      saved.lotNumber || 'Lot-160J',
+      saved.client || config.activeClient || 'Jaguar',
+      'auto_inspection_save'
+    );
 
     res.json({
       success: true,
       inspection: saved,
-      autoReport
+      autoReport: null
     });
   } catch (err) {
     console.error('[Save Inspection Error]', err);
@@ -9590,7 +10126,7 @@ app.post('/api/inspections', async (req, res) => {
 });
 
 // Debounced background scheduler for Arun's Pre-Processing Inventory Report
-// Prevents heavy synchronous XLSX serialization from blocking ISBN scan / init-isbn requests
+// Offloads heavy XLSX serialization to a worker thread and debounces 45s so active book scanning stays 0ms-lag
 const autoReportTimers = new Map();
 function scheduleAutoGenerateArunReport(lotNumber, client = 'Jaguar', triggerReason = 'scan_modal_verified') {
   const key = `${client}::${lotNumber || 'Lot-160J'}`;
@@ -9601,7 +10137,7 @@ function scheduleAutoGenerateArunReport(lotNumber, client = 'Jaguar', triggerRea
     autoReportTimers.delete(key);
     autoGenerateArunInventoryReport(lotNumber || 'Lot-160J', client, triggerReason)
       .catch((err) => console.warn('[Auto Report Background Warning]', err.message));
-  }, 5000);
+  }, 45000);
   autoReportTimers.set(key, timer);
 }
 
@@ -9801,7 +10337,7 @@ app.get('/api/inspections/report/download', async (req, res) => {
     const safeLot = lotNumber.replace(/[^a-zA-Z0-9_-]/g, '_');
     const reportsDir = getDbInfo().reportsDir;
     fs.ensureDirSync(reportsDir);
-    const xlsxBuffer = XLSX.write(qcResult.wb, { type: 'buffer', bookType: 'xlsx' });
+    const xlsxBuffer = await writeXlsxWorkbookAsync(qcResult.wb);
     const savedFilename = `${safeLot}_Arun_PreProcessing_Inventory_Report.xlsx`;
     const savedFilePath = path.join(reportsDir, savedFilename);
     await fs.writeFile(savedFilePath, xlsxBuffer);
@@ -9854,6 +10390,9 @@ if (fs.existsSync(FRONTEND_DIST)) {
 
 // Start HTTP server
 const httpServer = http.createServer(app);
+httpServer.keepAliveTimeout = 65000;
+httpServer.headersTimeout = 66000;
+httpServer.requestTimeout = 120000;
 httpServer.on('error', (err) => {
   if (err.code === 'EADDRINUSE') {
     console.error(`\n[CRITICAL ERROR] Port ${PORT} is already occupied by another running instance!`);
@@ -9873,12 +10412,20 @@ httpServer.listen(PORT, '0.0.0.0', () => {
   ips.forEach(ip => console.log(`  LAN HTTP:         http://${ip.address}:${PORT} (${ip.interface})`));
   console.log(`  Storage Root:     ${config.storagePath}`);
   console.log(`====================================================`);
+  // Warm in-memory indexes asynchronously right after listening so UI loads instantaneously
+  setImmediate(() => {
+    refreshDiskBoxesIndexAsync().catch(() => {});
+    refreshMetadataIndexAsync().catch(() => {});
+  });
 });
 
 // Start HTTPS server for Mobile Devices (LAN local environments)
 if (sslOptions && !process.env.RENDER) {
   try {
     const httpsServer = https.createServer(sslOptions, app);
+    httpsServer.keepAliveTimeout = 65000;
+    httpsServer.headersTimeout = 66000;
+    httpsServer.requestTimeout = 120000;
     httpsServer.on('error', (err) => {
       console.warn('[HTTPS Server] LAN HTTPS listener warning (cloud/restricted port mode):', err.message);
     });
@@ -9920,18 +10467,18 @@ setTimeout(async () => {
   await scanAllPendingJournalsForS3();
 }, 3000);
 
-// Fast background peer box sync every 6 seconds (Box A & Box B from PC 1 & PC 2; full journal mirror only if enabled)
+// Background peer box sync every 12 seconds (real-time push delivers new box shots instantly; this catches any missed shots with 0 disk overhead)
 setInterval(() => {
   if (!config.peerSyncEnabled) return;
   syncAllBoxShotsFromPeer().catch(() => {});
   if (config.peerSyncMode === 'full_mirror') {
     syncAllJournalsFromPeer().catch(() => {});
   }
-}, 6000);
+}, 12000);
 
-// Background S3 scan every 60 seconds (protected by isScanningS3 mutex & event-loop yielding)
+// Background S3 scan every 90 seconds (protected by isScanningS3 mutex & event-loop yielding)
 setInterval(() => {
   scanAllPendingJournalsForS3().catch(() => {});
-}, 60000);
+}, 90000);
 
 

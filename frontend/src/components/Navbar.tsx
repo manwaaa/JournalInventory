@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   Camera, 
   FolderOpen, 
@@ -76,19 +76,26 @@ export const Navbar: React.FC<NavbarProps> = ({
   const [isTogglingSync, setIsTogglingSync] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
 
-  const fetchPeerStatus = async () => {
+  const peerPollInFlightRef = useRef(false);
+
+  const fetchPeerStatus = async (force = false) => {
+    if (!force && (peerPollInFlightRef.current || document.hidden)) return;
+    peerPollInFlightRef.current = true;
     try {
       const res = await fetch('/api/sync/status');
       if (res.ok) {
         const data = await res.json();
         setPeerState(data);
       }
-    } catch (e) {}
+    } catch (e) {
+    } finally {
+      peerPollInFlightRef.current = false;
+    }
   };
 
   useEffect(() => {
-    fetchPeerStatus();
-    const interval = setInterval(fetchPeerStatus, 4000);
+    fetchPeerStatus(true);
+    const interval = setInterval(() => fetchPeerStatus(false), 6000);
     return () => clearInterval(interval);
   }, []);
 

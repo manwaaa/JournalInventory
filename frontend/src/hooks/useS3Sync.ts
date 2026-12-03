@@ -22,8 +22,13 @@ export function useS3Sync(pollIntervalMs = 5000) {
   const [isManualSyncing, setIsManualSyncing] = useState(false);
   const [syncFeedback, setSyncFeedback] = useState<string | null>(null);
   const pollTimerRef = useRef<any>(null);
+  const inFlightRef = useRef<boolean>(false);
 
-  const fetchStatus = useCallback(async () => {
+  const fetchStatus = useCallback(async (force = false) => {
+    if (!force && (inFlightRef.current || (typeof document !== 'undefined' && document.hidden))) {
+      return;
+    }
+    inFlightRef.current = true;
     try {
       const res = await fetch('/api/s3/sync-status');
       if (res.ok) {
@@ -46,12 +51,14 @@ export function useS3Sync(pollIntervalMs = 5000) {
     } catch (err) {
       // Keep previous status or mark not loading
       setStatus((prev: S3SyncStatus) => ({ ...prev, isLoading: false }));
+    } finally {
+      inFlightRef.current = false;
     }
   }, []);
 
   useEffect(() => {
-    fetchStatus();
-    pollTimerRef.current = setInterval(fetchStatus, pollIntervalMs);
+    fetchStatus(true);
+    pollTimerRef.current = setInterval(() => fetchStatus(false), pollIntervalMs);
 
     return () => {
       if (pollTimerRef.current) clearInterval(pollTimerRef.current);

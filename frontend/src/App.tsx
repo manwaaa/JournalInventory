@@ -39,6 +39,7 @@ import { useBarcodeScanner } from './hooks/useBarcodeScanner';
 import { useSoundEffects } from './hooks/useSoundEffects';
 import { useS3Sync } from './hooks/useS3Sync';
 import { validateAndCleanBarcode, isJaguarLot, isMatchingBoxNumber, isMatchingLotAndBox, doesBoxUrlMatchLotAndBox } from './utils/barcode';
+import { fetchWithRetry } from './utils/api';
 
 import { 
   CaptureStep, 
@@ -303,91 +304,123 @@ export function App() {
 
   const { playAudioCue } = useSoundEffects(true);
 
-  // Fetch Boxes List from manifest
-  const fetchBoxesList = useCallback(async (clientOverride?: string) => {
-    try {
-      const client = clientOverride || activeClient;
-      const res = await fetch(`/api/boxes/list?client=${encodeURIComponent(client)}`);
-      if (res.ok) {
-        const data = await res.json();
-        const boxes: BoxSummary[] = data.boxes || [];
-        setBoxesList(boxes);
-        const currentLot = lotNumberLiveRef.current;
-        const currentBox = boxNumberLiveRef.current;
-        if (currentBox) {
-          const matched = boxes.find(b => isMatchingLotAndBox(b.lotNumber, b.boxNumber, currentLot, currentBox, { allowBothUnassigned: true }));
-          if (matched) {
-            setActiveBoxSummary(prev => {
-              if (matched.isS3FullyVerified && (!prev || !prev.isS3FullyVerified)) {
-                playAudioCue('success');
-                setToastAlert({
-                  type: 'success',
-                  message: `🎉 Box ${matched.boxNumber}: 100% S3 Cloud Verified! All ${matched.totalBooks} journals confirmed in AWS.`
-                });
-              }
-              return prev ? { ...prev, ...matched } : matched;
-            });
+  const boxesListInFlightRef = useRef<Promise<void> | null>(null);
+  const lastBoxesFetchAtRef = useRef<number>(0);
+
+  // Fetch Boxes List from manifest (deduplicated & throttled so SSE bursts never pile up requests)
+  const fetchBoxesList = useCallback(async (clientOverride?: string, force: boolean = false) => {
+    const now = Date.now();
+    if (!force && !clientOverride && boxesListInFlightRef.current) {
+      return boxesListInFlightRef.current;
+    }
+    if (!force && !clientOverride && (now - lastBoxesFetchAtRef.current) < 1200) {
+      return;
+    }
+
+    const task = (async () => {
+      try {
+        lastBoxesFetchAtRef.current = Date.now();
+        const client = clientOverride || activeClient;
+        const res = await fetchWithRetry(`/api/boxes/list?client=${encodeURIComponent(client)}`, undefined, { retries: 2 });
+        if (res.ok) {
+          const data = await res.json();
+          const boxes: BoxSummary[] = data.boxes || [];
+          setBoxesList(boxes);
+          const currentLot = lotNumberLiveRef.current;
+          const currentBox = boxNumberLiveRef.current;
+          if (currentBox) {
+            const matched = boxes.find(b => isMatchingLotAndBox(b.lotNumber, b.boxNumber, currentLot, currentBox, { allowBothUnassigned: true }));
+            if (matched) {
+              setActiveBoxSummary(prev => {
+                if (matched.isS3FullyVerified && (!prev || !prev.isS3FullyVerified)) {
+                  playAudioCue('success');
+                  setToastAlert({
+                    type: 'success',
+                    message: `🎉 Box ${matched.boxNumber}: 100% S3 Cloud Verified! All ${matched.totalBooks} journals confirmed in AWS.`
+                  });
+                }
+                return prev ? { ...prev, ...matched } : matched;
+              });
+            }
           }
         }
+      } catch (e) {
+        console.warn('Failed to fetch boxes list:', e);
+      } finally {
+        boxesListInFlightRef.current = null;
       }
-    } catch (e) {
-      console.warn('Failed to fetch boxes list:', e);
-    }
+    })();
+
+    boxesListInFlightRef.current = task;
+    return task;
   }, [activeClient, playAudioCue]);
+
+  const statusFetchInFlightRef = useRef<Promise<void> | null>(null);
 
   // Fetch status & optionally config/manifest
   const fetchStatus = useCallback(async (includeManifest: boolean = false) => {
-    try {
-      if (includeManifest) {
-        const [resStatus, resConfig, resManifest] = await Promise.all([
-          fetch('/api/system/status'),
-          fetch('/api/system/config'),
-          fetch('/api/manifest')
-        ]);
-        if (resStatus.ok) {
-          const data = await resStatus.json();
-          setSystemStatus(data);
-          if (data.activeClient) {
-            setActiveClient(data.activeClient);
-          }
-        }
-        if (resConfig.ok) {
-          const cfg = await resConfig.json();
-          setSystemConfig(cfg);
-          applyConfigToCamera(cfg);
-          if (cfg.activeClient) {
-            setActiveClient(cfg.activeClient);
-          }
-        }
-        if (resManifest.ok) {
-          const m = await resManifest.json();
-          setManifestData(m);
-          setManifestCount(m.totalCount || 0);
-        }
-      } else {
-        const resStatus = await fetch('/api/system/status');
-        if (resStatus.ok) {
-          const data = await resStatus.json();
-          setSystemStatus(data);
-          if (data.activeClient) {
-            setActiveClient(data.activeClient);
-          }
-          if (typeof data.manifestCount === 'number') {
-            setManifestCount(data.manifestCount);
-          }
-        }
-      }
-      fetchBoxesList();
-    } catch (err) {
-      console.error('Failed to fetch system status:', err);
+    if (!includeManifest && statusFetchInFlightRef.current) {
+      return statusFetchInFlightRef.current;
     }
+    const task = (async () => {
+      try {
+        if (includeManifest) {
+          const [resStatus, resConfig, resManifest] = await Promise.all([
+            fetchWithRetry('/api/system/status', undefined, { retries: 3 }),
+            fetchWithRetry('/api/system/config', undefined, { retries: 3 }),
+            fetchWithRetry('/api/manifest', undefined, { retries: 3 })
+          ]);
+          if (resStatus.ok) {
+            const data = await resStatus.json();
+            setSystemStatus(data);
+            if (data.activeClient) {
+              setActiveClient(data.activeClient);
+            }
+          }
+          if (resConfig.ok) {
+            const cfg = await resConfig.json();
+            setSystemConfig(cfg);
+            applyConfigToCamera(cfg);
+            if (cfg.activeClient) {
+              setActiveClient(cfg.activeClient);
+            }
+          }
+          if (resManifest.ok) {
+            const m = await resManifest.json();
+            setManifestData(m);
+            setManifestCount(m.totalCount || 0);
+          }
+        } else {
+          const resStatus = await fetchWithRetry('/api/system/status', undefined, { retries: 2 });
+          if (resStatus.ok) {
+            const data = await resStatus.json();
+            setSystemStatus(data);
+            if (data.activeClient) {
+              setActiveClient(data.activeClient);
+            }
+            if (typeof data.manifestCount === 'number') {
+              setManifestCount(data.manifestCount);
+            }
+          }
+        }
+        fetchBoxesList();
+      } catch (err) {
+        console.error('Failed to fetch system status:', err);
+      } finally {
+        statusFetchInFlightRef.current = null;
+      }
+    })();
+    if (!includeManifest) {
+      statusFetchInFlightRef.current = task;
+    }
+    return task;
   }, [fetchBoxesList]);
 
   // One-Click Client Profile Switcher
   const handleSelectClient = async (client: string) => {
     if (client === activeClient) return;
     try {
-      const res = await fetch('/api/system/client', {
+      const res = await fetchWithRetry('/api/system/client', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ client })
@@ -433,7 +466,7 @@ export function App() {
     isManualSyncing: isS3ManualSyncing,
     syncFeedback: s3SyncFeedback,
     triggerSyncAll: triggerS3SyncAll,
-  } = useS3Sync(5000);
+  } = useS3Sync(8000);
 
   const lotNumberLiveRef = useRef(lotNumber);
   lotNumberLiveRef.current = lotNumber;
@@ -776,7 +809,7 @@ export function App() {
     }
 
     try {
-      const res = await fetch('/api/capture/init-isbn', {
+      const res = await fetchWithRetry('/api/capture/init-isbn', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ 
@@ -998,7 +1031,7 @@ export function App() {
     playAudioCue('beep');
 
     try {
-      const res = await fetch('/api/capture/init-box', {
+      const res = await fetchWithRetry('/api/capture/init-box', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ lotNumber: targetLot, boxNumber: targetBox, client: activeClient })
@@ -1083,7 +1116,7 @@ export function App() {
     const target = verifyDetailsModal;
     setIsSavingVerifyModal(true);
     try {
-      const res = await fetch('/api/verify-physical', {
+      const res = await fetchWithRetry('/api/verify-physical', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1139,7 +1172,7 @@ export function App() {
     setToastAlert(null);
 
     try {
-      const res = await fetch('/api/capture/save-shot', {
+      const res = await fetchWithRetry('/api/capture/save-shot', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1153,7 +1186,7 @@ export function App() {
           totalParts,
           client: activeClient
         })
-      });
+      }, { retries: 2, retryDelayMs: 500, timeoutMs: 60000 });
 
       const data = await res.json();
       if (!res.ok) {
@@ -1165,12 +1198,16 @@ export function App() {
       }
 
       const shotDef = SHOT_DEFINITIONS[shotNumber - 1];
+      // Use lightweight server URL instead of retaining multi-MB base64 strings in React state & undo history
+      const savedPreviewUrl = data.relativeUrl
+        ? `${data.relativeUrl}?t=${Date.now()}`
+        : base64Data;
       const newShotInfo: ShotInfo = {
         filename: data.filename,
         savedAt: new Date().toISOString(),
         type: shotDef.label,
         scope: shotDef.scope,
-        previewDataUrl: base64Data,
+        previewDataUrl: savedPreviewUrl,
         blurScore
       };
 
@@ -1320,6 +1357,7 @@ export function App() {
     } : null;
 
     setIsCapturing(true);
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
     const result = await captureSnapshot({
       quality: systemConfig?.imageQuality ?? 1,
       watermark: watermarkConfig,
@@ -1446,7 +1484,7 @@ export function App() {
     playAudioCue('click');
 
     try {
-      const res = await fetch('/api/capture/undo-shot', {
+      const res = await fetchWithRetry('/api/capture/undo-shot', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

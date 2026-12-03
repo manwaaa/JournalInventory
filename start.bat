@@ -24,7 +24,7 @@ cd frontend && call npm run build && cd ..
 
 echo [3/3] Clearing port 3001 and launching local server...
 for /f "tokens=5" %%a in ('netstat -aon ^| findstr :3001') do taskkill /f /pid %%a 2>nul
-start "" "http://localhost:3001"
+start /b "" cmd /c "timeout /t 3 /nobreak >nul && start "" http://localhost:3001"
 cd backend && node server.js
 
 pause

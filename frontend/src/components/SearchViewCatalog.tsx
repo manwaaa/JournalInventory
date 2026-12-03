@@ -390,9 +390,16 @@ export const SearchViewCatalog: React.FC<SearchViewCatalogProps> = ({
   useEffect(() => {
     fetchItems();
     checkSyncStatus();
-    const interval = setInterval(() => {
-      checkSyncStatus();
-    }, 3000);
+    let inFlight = false;
+    const interval = setInterval(async () => {
+      if (inFlight || document.hidden) return;
+      inFlight = true;
+      try {
+        await checkSyncStatus();
+      } finally {
+        inFlight = false;
+      }
+    }, 6000);
     return () => clearInterval(interval);
   }, []);
 
