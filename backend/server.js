@@ -7258,10 +7258,24 @@ app.post('/api/capture/save-shot', async (req, res) => {
       }
     } catch (e) {}
 
-    // Save image buffer to disk
+    // Save image buffer to disk atomically (with brief EBUSY/EPERM retry on Windows)
     const cleanBase64 = imageBase64.replace(/^data:image\/\w+;base64,/, '');
     const buffer = Buffer.from(cleanBase64, 'base64');
-    await fs.writeFile(filePath, buffer);
+    const tmpFilePath = `${filePath}.tmp_${Date.now()}`;
+    await fs.writeFile(tmpFilePath, buffer);
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        await fs.move(tmpFilePath, filePath, { overwrite: true });
+        break;
+      } catch (moveErr) {
+        if ((moveErr.code === 'EBUSY' || moveErr.code === 'EPERM') && attempt < 3) {
+          await new Promise(r => setTimeout(r, 150 * (attempt + 1)));
+          continue;
+        }
+        await fs.remove(tmpFilePath).catch(() => {});
+        throw moveErr;
+      }
+    }
 
     // Universal manifest lookup for lot & box (manifest is authoritative; never bleed from a different active ISBN)
     const manifestMatchForShot = findManifestItem(baseIsbnOnly) || findManifestItem(cleanIsbn) || findManifestItem(isbn);
