@@ -1393,6 +1393,7 @@ export function App() {
   const handleRetakeShot = (shotNumber: number) => {
     playAudioCue('click');
     setCurrentStep(`CAPTURE_SHOT_${shotNumber}` as CaptureStep);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   // Cancel active retake without replacing existing photo

@@ -510,8 +510,12 @@ export const ReviewCard: React.FC<ReviewCardProps> = ({
                       </>
                     )}
                     <button
-                      onClick={() => onRetakeShot(def.shotNumber)}
-                      className={`absolute bottom-1.5 right-1.5 px-2.5 py-0.5 rounded-lg text-[10px] font-semibold backdrop-blur-md border flex items-center space-x-1 shadow transition-all hover:scale-105 cursor-pointer ${
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onRetakeShot(def.shotNumber);
+                      }}
+                      className={`absolute bottom-1.5 right-1.5 z-10 px-2.5 py-0.5 rounded-lg text-[10px] font-semibold backdrop-blur-md border flex items-center space-x-1 shadow transition-all hover:scale-105 cursor-pointer ${
                         isCurrentlyRetaking
                           ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 border-amber-300 ring-2 ring-amber-400 font-bold'
                           : 'bg-black/75 hover:bg-black text-white border-white/20'
