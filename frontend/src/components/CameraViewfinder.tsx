@@ -185,7 +185,12 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   const isCameraUnavailable = Boolean(cameraError) || (!isStreaming && devices.length === 0);
   const errorMessage = cameraError || 'Camera is off or not detected. Please plug in or turn on your camera hardware.';
 
-  const isBoxStationFinished = stationRole === 'box_level' && isBoxLevelDone;
+  const isBoxStationFinished =
+    stationRole === 'box_level' &&
+    isBoxLevelDone &&
+    !isRetaking &&
+    currentStep !== 'CAPTURE_SHOT_1' &&
+    currentStep !== 'CAPTURE_SHOT_2';
 
   const getCameraLabel = (device: CameraDevice) => {
     let roleTag = '';
@@ -1122,6 +1127,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
               {onRetakeShot && (
                 <>
                   <button
+                    type="button"
                     onClick={() => onRetakeShot(1)}
                     className="flex items-center space-x-1.5 px-4 py-2.5 rounded-xl font-semibold text-xs text-white bg-white/10 hover:bg-white/20 border border-white/20 transition-all active:scale-95 cursor-pointer"
                   >
@@ -1129,6 +1135,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                     <span>Retake 1. Box A</span>
                   </button>
                   <button
+                    type="button"
                     onClick={() => onRetakeShot(2)}
                     className="flex items-center space-x-1.5 px-4 py-2.5 rounded-xl font-semibold text-xs text-white bg-white/10 hover:bg-white/20 border border-white/20 transition-all active:scale-95 cursor-pointer"
                   >
@@ -1191,7 +1198,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       </div>
 
       {/* Bottom Shutter Capture Bar */}
-      {isStepCaptureActive && !isBoxStationFinished && !(stationRole === 'book_level' && !hasBoxShots && (currentStep === 'CAPTURE_SHOT_1' || currentStep === 'CAPTURE_SHOT_2')) && (
+      {isStepCaptureActive && !isBoxStationFinished && !(stationRole === 'book_level' && !hasBoxShots && !isRetaking && (currentStep === 'CAPTURE_SHOT_1' || currentStep === 'CAPTURE_SHOT_2')) && (
         <div className={`p-3.5 border-t flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 transition-colors ${
           isRetaking ? 'bg-amber-950/80 border-amber-500/60' : 'bg-slate-900 border-slate-800'
         }`}>

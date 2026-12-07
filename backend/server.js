@@ -5213,7 +5213,21 @@ async function autoGenerateArunInventoryReport(lotNumber, client = 'Jaguar', tri
     const filename = `${safeLot}_Arun_PreProcessing_Inventory_Report.xlsx`;
     const filePath = path.join(reportsDir, filename);
     const buffer = await writeXlsxWorkbookAsync(qcResult.wb);
-    await fs.writeFile(filePath, buffer);
+    const tmpFilePath = `${filePath}.tmp_${Date.now()}`;
+    await fs.writeFile(tmpFilePath, buffer);
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        await fs.move(tmpFilePath, filePath, { overwrite: true });
+        break;
+      } catch (moveErr) {
+        if ((moveErr.code === 'EBUSY' || moveErr.code === 'EPERM') && attempt < 3) {
+          await new Promise(r => setTimeout(r, 150 * (attempt + 1)));
+          continue;
+        }
+        await fs.remove(tmpFilePath).catch(() => {});
+        throw moveErr;
+      }
+    }
 
     const record = recordGeneratedReport({
       lotNumber: cleanLot,
@@ -6246,7 +6260,21 @@ async function saveBoxShotToFile(lotNumber, boxNumber, shotNumber, buffer, blurS
     }
   } catch (e) {}
 
-  await fs.writeFile(filePath, buffer);
+  const tmpBoxFilePath = `${filePath}.tmp_${Date.now()}`;
+  await fs.writeFile(tmpBoxFilePath, buffer);
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      await fs.move(tmpBoxFilePath, filePath, { overwrite: true });
+      break;
+    } catch (moveErr) {
+      if ((moveErr.code === 'EBUSY' || moveErr.code === 'EPERM') && attempt < 3) {
+        await new Promise(r => setTimeout(r, 150 * (attempt + 1)));
+        continue;
+      }
+      await fs.remove(tmpBoxFilePath).catch(() => {});
+      throw moveErr;
+    }
+  }
 
   const resolvedSourceStation = (sourceStation && String(sourceStation).trim()) || getLocalStationName();
   const effectiveSavedAt = (savedAtOverride && parseTimestampMs(savedAtOverride) > 0)
@@ -8857,7 +8885,21 @@ app.post('/api/sync/receive-shot', async (req, res) => {
 
     const cleanBase64 = imageBase64.replace(/^data:image\/\w+;base64,/, '');
     const buffer = Buffer.from(cleanBase64, 'base64');
-    await fs.writeFile(filePath, buffer);
+    const tmpFilePath = `${filePath}.tmp_${Date.now()}`;
+    await fs.writeFile(tmpFilePath, buffer);
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        await fs.move(tmpFilePath, filePath, { overwrite: true });
+        break;
+      } catch (moveErr) {
+        if ((moveErr.code === 'EBUSY' || moveErr.code === 'EPERM') && attempt < 3) {
+          await new Promise(r => setTimeout(r, 150 * (attempt + 1)));
+          continue;
+        }
+        await fs.remove(tmpFilePath).catch(() => {});
+        throw moveErr;
+      }
+    }
 
     let metadata = incomingMeta || readIsbnMetadata(cleanIsbn) || {
       identifier: cleanIsbn,

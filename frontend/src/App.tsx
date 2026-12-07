@@ -1250,14 +1250,18 @@ export function App() {
         } else {
           setCurrentStep(`CAPTURE_SHOT_${remaining[0]}` as CaptureStep);
         }
-      } else if (stationRole === 'box_level' && shotNumber === 2) {
-        // Shot 2 is complete on PC 1
-        playAudioCue('success');
-        setCurrentStep('COMPLETE');
-        setToastAlert({
-          message: `📦 Box level completed for ${activeIsbn}! Shot 1 & 2 saved. PC 2 can now capture book shots.`,
-          type: 'info'
-        });
+      } else if (stationRole === 'box_level') {
+        if (updatedShots[1] && updatedShots[2]) {
+          playAudioCue('success');
+          setCurrentStep('COMPLETE');
+          setToastAlert({
+            message: `📦 Box level completed for ${activeIsbn}! Shot 1 & 2 saved. PC 3–7 can now capture book shots.`,
+            type: 'info'
+          });
+        } else {
+          setCurrentStep(!updatedShots[1] ? 'CAPTURE_SHOT_1' : 'CAPTURE_SHOT_2');
+        }
+        fetchBoxesList();
       } else if (stationRole === 'book_level') {
         let nextBookShot = 3;
         for (let s = 3; s <= 7; s++) {
@@ -1744,6 +1748,10 @@ export function App() {
         const curActiveIsbn = activeIsbnRef.current;
         const inputVal = (isbnInputRefValue.current || '').trim();
 
+        // Do NOT treat session as finished while the user is actively retaking an existing shot
+        const activeShotNum = step.startsWith('CAPTURE_SHOT_') ? parseInt(step.replace('CAPTURE_SHOT_', ''), 10) : null;
+        const isActivelyRetaking = Boolean(activeShotNum && currentShots[activeShotNum]);
+
         // Check if the current station role has completed all required shots:
         const isBoxDone = role === 'box_level' && Boolean(currentShots[1] && currentShots[2]);
         const isBoxSpineDone = role === 'box_spine' && Boolean(currentShots[1] && currentShots[2] && currentShots[4]);
@@ -1751,7 +1759,7 @@ export function App() {
         const isFullDone = Boolean(currentShots[1] && currentShots[2] && currentShots[3] && currentShots[4] && currentShots[5] && currentShots[6] && currentShots[7]);
         const hasAllBookShots = Boolean(currentShots[3] && currentShots[4] && currentShots[5] && currentShots[6] && currentShots[7]);
 
-        const isSessionFinished = step === 'COMPLETE' || isBoxDone || isBoxSpineDone || isBookDone || (role === 'all_in_one' && (isFullDone || hasAllBookShots));
+        const isSessionFinished = !isActivelyRetaking && (step === 'COMPLETE' || isBoxDone || isBoxSpineDone || isBookDone || (role === 'all_in_one' && (isFullDone || hasAllBookShots)));
 
         // If session is complete / ready for next journal: 1-press Enter proceeds immediately
         if (isSessionFinished) {
