@@ -931,18 +931,57 @@ function findManifestItem(identifier, targetClient = config.activeClient) {
 
   if (candidateList.length === 0) return null;
 
-  // Priority match: items tagged with the active client
+  // Helper to score bibliographic richness and merge non-empty fields across duplicate records
+  const isCleanVal = (v) => {
+    if (v === undefined || v === null) return false;
+    const s = String(v).trim();
+    return s !== '' && s.toLowerCase() !== 'null' && s.toLowerCase() !== 'undefined';
+  };
+  const bibScore = (it) =>
+    (isCleanVal(it.publicationYear) ? 2 : 0) +
+    (isCleanVal(it.volume) ? 2 : 0) +
+    (isCleanVal(it.issues) ? 2 : 0) +
+    (isCleanVal(it.publisher) ? 1 : 0) +
+    (isCleanVal(it.printIssn) ? 1 : 0) +
+    (isCleanVal(it.title) ? 1 : 0);
+
+  let pool = candidateList;
   if (targetClient) {
     const targetLower = targetClient.toLowerCase();
-    for (const item of candidateList) {
+    const clientMatches = candidateList.filter(item => {
       const itemClient = item.client || (isJaguarLot(item.lotNumber, item.project) ? 'Jaguar' : 'Mustang');
-      if (itemClient.toLowerCase() === targetLower) {
-        return item;
-      }
+      return itemClient.toLowerCase() === targetLower;
+    });
+    if (clientMatches.length > 0) pool = clientMatches;
+  }
+
+  // Pick the most complete record in pool (breaking ties by most recently imported / last in array)
+  let best = pool[pool.length - 1];
+  let bestScore = bibScore(best);
+  for (let i = pool.length - 2; i >= 0; i--) {
+    const sc = bibScore(pool[i]);
+    if (sc > bestScore) {
+      best = pool[i];
+      bestScore = sc;
     }
   }
 
-  return candidateList[0] || null;
+  if (candidateList.length === 1) return best;
+
+  // Fill any missing bibliographic fields from sibling records of the same ISBN so uploaded details are never null
+  const enriched = { ...best };
+  const fillFields = ['title', 'author', 'publisher', 'printIssn', 'publicationYear', 'volume', 'issues', 'parts', 'order', 'lotNumber', 'boxNumber'];
+  for (const field of fillFields) {
+    if (!isCleanVal(enriched[field])) {
+      for (let i = candidateList.length - 1; i >= 0; i--) {
+        if (isCleanVal(candidateList[i][field])) {
+          enriched[field] = String(candidateList[i][field]).trim();
+          break;
+        }
+      }
+    }
+  }
+  return enriched;
 }
 
 /**
@@ -2602,6 +2641,43 @@ app.post('/api/manifest/import', async (req, res) => {
       return res.status(400).json({ error: 'No valid journal items found.' });
     }
 
+    const cleanField = (val) => {
+      if (val === undefined || val === null) return '';
+      const s = String(val).trim();
+      if (!s || s.toLowerCase() === 'null' || s.toLowerCase() === 'undefined') return '';
+      return s;
+    };
+
+    // Index existing manifest items by sanitized ISBN so re-uploads/rebox CSVs NEVER wipe out
+    // previously uploaded bibliographic fields (Volume, Issues, Publication Year, Publisher, Print ISSN, Parts, Order)
+    const existingByIsbn = new Map();
+    if (Array.isArray(manifestData.items)) {
+      for (const oldItem of manifestData.items) {
+        const key = sanitizeIsbn(oldItem.isbn);
+        if (!key) continue;
+        const prev = existingByIsbn.get(key);
+        if (!prev) {
+          existingByIsbn.set(key, oldItem);
+        } else {
+          existingByIsbn.set(key, {
+            ...prev,
+            ...oldItem,
+            lotNumber: cleanField(oldItem.lotNumber) || cleanField(prev.lotNumber),
+            boxNumber: cleanField(oldItem.boxNumber) || cleanField(prev.boxNumber),
+            title: cleanField(oldItem.title) || cleanField(prev.title),
+            author: cleanField(oldItem.author) || cleanField(prev.author),
+            publisher: cleanField(oldItem.publisher) || cleanField(prev.publisher),
+            printIssn: cleanField(oldItem.printIssn) || cleanField(prev.printIssn),
+            publicationYear: cleanField(oldItem.publicationYear) || cleanField(prev.publicationYear),
+            volume: cleanField(oldItem.volume) || cleanField(prev.volume),
+            issues: cleanField(oldItem.issues) || cleanField(prev.issues),
+            parts: cleanField(oldItem.parts) || cleanField(prev.parts),
+            order: cleanField(oldItem.order) || cleanField(prev.order)
+          });
+        }
+      }
+    }
+
     const newManifestEntries = [];
     const allCleanNewItems = [];
 
@@ -2612,32 +2688,41 @@ app.post('/api/manifest/import', async (req, res) => {
       const manifestId = `m_${Date.now()}_${groupCounter}_${safeTag}`;
 
       const cleanGroupItems = grp.rawItems.map(({ item, originalIdx }) => {
-        const lotNumber = item.lotNumber ? String(item.lotNumber).trim() : '';
-        const rawProject = item.project ? String(item.project).trim() : '';
-        const itemClient = isJaguarLot(lotNumber, rawProject, item.client) ? 'Jaguar' : 'Mustang';
-        return {
-          sNo: item.sNo ? String(item.sNo).trim() : String(originalIdx + 1),
-          isbn: String(item.isbn || '').trim(),
+        const rawIsbn = cleanField(item.isbn);
+        const existing = existingByIsbn.get(sanitizeIsbn(rawIsbn)) || null;
+        const lotNumber = cleanField(item.lotNumber) || cleanField(existing?.lotNumber);
+        const rawProject = cleanField(item.project);
+        // Lot number with 'J' (e.g. Lot-160J) always takes precedence for Jaguar classification
+        const lotHasJ = lotNumber.toLowerCase().includes('j');
+        const itemClient = lotHasJ
+          ? 'Jaguar'
+          : (isJaguarLot(lotNumber, rawProject, item.client || existing?.client) ? 'Jaguar' : 'Mustang');
+        const merged = {
+          sNo: cleanField(item.sNo) || cleanField(existing?.sNo) || String(originalIdx + 1),
+          isbn: rawIsbn,
           lotNumber,
-          boxNumber: item.boxNumber ? String(item.boxNumber).trim() : '',
-          title: item.title ? String(item.title).trim() : '',
-          author: item.author ? String(item.author).trim() : '',
-          publisher: item.publisher ? String(item.publisher).trim() : '',
-          printIssn: item.printIssn ? String(item.printIssn).trim() : '',
-          publicationYear: item.publicationYear ? String(item.publicationYear).trim() : '',
-          volume: item.volume ? String(item.volume).trim() : '',
-          issues: item.issues ? String(item.issues).trim() : '',
-          parts: item.parts !== undefined && item.parts !== null ? String(item.parts).trim() : '',
-          order: item.order ? String(item.order).trim() : '',
+          boxNumber: cleanField(item.boxNumber) || cleanField(existing?.boxNumber),
+          title: cleanField(item.title) || cleanField(existing?.title),
+          author: cleanField(item.author) || cleanField(existing?.author),
+          publisher: cleanField(item.publisher) || cleanField(existing?.publisher),
+          printIssn: cleanField(item.printIssn) || cleanField(existing?.printIssn),
+          publicationYear: cleanField(item.publicationYear) || cleanField(existing?.publicationYear),
+          volume: cleanField(item.volume) || cleanField(existing?.volume),
+          issues: cleanField(item.issues) || cleanField(existing?.issues),
+          parts: cleanField(item.parts) || cleanField(existing?.parts),
+          order: cleanField(item.order) || cleanField(existing?.order),
           isProcessable: item.isProcessable !== false && String(item.isProcessable).toLowerCase() !== 'false' && String(item.isProcessable).toLowerCase() !== 'no',
-          reason: item.reason ? String(item.reason).trim() : '',
-          notes: item.notes ? String(item.notes).trim() : '',
+          reason: cleanField(item.reason) || cleanField(existing?.reason),
+          notes: cleanField(item.notes) || cleanField(existing?.notes),
           client: itemClient,
           importedAt: importTimestamp,
           manifestId: manifestId,
           manifestFilename: safeFilename,
           sheetName: grp.sheetName
         };
+        // Update lookup map so later duplicate rows in the same import also inherit non-empty fields
+        existingByIsbn.set(sanitizeIsbn(rawIsbn), merged);
+        return merged;
       });
 
       const processableCount = cleanGroupItems.filter(i => i.isProcessable).length;
@@ -2661,17 +2746,44 @@ app.post('/api/manifest/import', async (req, res) => {
       allCleanNewItems.push(...cleanGroupItems);
     }
 
+    // Deduplicate allCleanNewItems by sanitized ISBN (keeping the merged/richest final entry per ISBN)
+    const dedupedNewMap = new Map();
+    for (const item of allCleanNewItems) {
+      const k = sanitizeIsbn(item.isbn);
+      const prev = dedupedNewMap.get(k);
+      if (!prev) {
+        dedupedNewMap.set(k, item);
+      } else {
+        dedupedNewMap.set(k, {
+          ...prev,
+          ...item,
+          lotNumber: cleanField(item.lotNumber) || cleanField(prev.lotNumber),
+          boxNumber: cleanField(item.boxNumber) || cleanField(prev.boxNumber),
+          title: cleanField(item.title) || cleanField(prev.title),
+          author: cleanField(item.author) || cleanField(prev.author),
+          publisher: cleanField(item.publisher) || cleanField(prev.publisher),
+          printIssn: cleanField(item.printIssn) || cleanField(prev.printIssn),
+          publicationYear: cleanField(item.publicationYear) || cleanField(prev.publicationYear),
+          volume: cleanField(item.volume) || cleanField(prev.volume),
+          issues: cleanField(item.issues) || cleanField(prev.issues),
+          parts: cleanField(item.parts) || cleanField(prev.parts),
+          order: cleanField(item.order) || cleanField(prev.order)
+        });
+      }
+    }
+    const finalNewItems = Array.from(dedupedNewMap.values());
+
     if (replaceAll) {
-      manifestData.items = allCleanNewItems;
+      manifestData.items = finalNewItems;
       manifestData.manifests = newManifestEntries;
     } else {
       if (!Array.isArray(manifestData.items)) manifestData.items = [];
       if (!Array.isArray(manifestData.manifests)) manifestData.manifests = [];
 
-      // Replace matching ISBNs with the latest details while keeping remaining previous items
-      const newIsbnSet = new Set(allCleanNewItems.map(i => sanitizeIsbn(i.isbn)));
+      // Replace matching ISBNs with the merged details (preserving all non-empty biblio fields) while keeping remaining previous items
+      const newIsbnSet = new Set(finalNewItems.map(i => sanitizeIsbn(i.isbn)));
       const retainedOldItems = manifestData.items.filter(i => !newIsbnSet.has(sanitizeIsbn(i.isbn)));
-      manifestData.items = [...retainedOldItems, ...allCleanNewItems];
+      manifestData.items = [...retainedOldItems, ...finalNewItems];
 
       // Append new sheet / lot manifest entries
       manifestData.manifests = [...manifestData.manifests, ...newManifestEntries];

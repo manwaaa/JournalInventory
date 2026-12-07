@@ -88,10 +88,31 @@ export const ManifestImportModal: React.FC<ManifestImportModalProps> = ({
         headerIdx = 0;
       }
 
-      const getIdx = (patterns: string[]) => {
+      const cleanCell = (val: any): string => {
+        if (val === undefined || val === null) return '';
+        const s = String(val).trim();
+        if (!s || s.toLowerCase() === 'null' || s.toLowerCase() === 'undefined') return '';
+        return s;
+      };
+
+      const getIdx = (patterns: string[], excludePatterns: string[] = []) => {
+        const normPatterns = patterns.map(p => p.toLowerCase().replace(/[^a-z0-9]/g, ''));
+        const normExcludes = excludePatterns.map(p => p.toLowerCase().replace(/[^a-z0-9]/g, ''));
+        const isExcluded = (clean: string) => normExcludes.some(ex => clean.includes(ex));
+
+        // 1. Exact normalized header match first (e.g. "Issues" before "Physical Issue Remarks")
+        for (const pat of normPatterns) {
+          const exact = headerRow.findIndex(h => {
+            const clean = h.toLowerCase().replace(/[^a-z0-9]/g, '');
+            return clean === pat && !isExcluded(clean);
+          });
+          if (exact !== -1) return exact;
+        }
+        // 2. Safe substring fallback
         return headerRow.findIndex(h => {
           const clean = h.toLowerCase().replace(/[^a-z0-9]/g, '');
-          return patterns.some(p => clean.includes(p.toLowerCase().replace(/[^a-z0-9]/g, '')));
+          if (isExcluded(clean)) return false;
+          return normPatterns.some(p => clean.includes(p));
         });
       };
 
@@ -100,13 +121,15 @@ export const ManifestImportModal: React.FC<ManifestImportModalProps> = ({
       const lotIdx = getIdx(['lotno', 'lot']);
       const boxIdx = getIdx(['rbbox', 'boxno', 'box']);
       const isbnIdx = getIdx(['isbn', 'barcode']);
-      const titleIdx = getIdx(['title', 'journaltitle', 'journal']);
+      const titleIdx = getIdx(['journalname', 'journaltitle', 'title', 'journal']);
       const authorIdx = getIdx(['author']);
       const publisherIdx = getIdx(['publisher']);
-      const issnIdx = getIdx(['issn', 'printissn']);
-      const yearIdx = getIdx(['year', 'publicationyear']);
-      const volIdx = getIdx(['volume', 'vol']);
-      const issuesIdx = getIdx(['issues', 'issue']);
+      const issnIdx = getIdx(['printissn', 'issn']);
+      const yearIdx = getIdx(['publicationyear', 'pubyear', 'year'], ['import', 'created', 'updated']);
+      const volIdx = getIdx(['volume', 'volno', 'vol'], ['invoice', 'involve']);
+      const issuesIdx = getIdx(['issues', 'issueno', 'issue', 'iss'], ['status', 'remark', 'reason', 'hold', 'note', 'physical', 'discrepancy', 'error', 'problem', 'comment', 'issn']);
+      const partsIdx = getIdx(['parts', 'totalparts', 'noofparts', 'part']);
+      const orderIdx = getIdx(['order', 'orderno', 'ordername']);
       const statusIdx = getIdx(['status', 'processable', 'eligible', 'allowed']);
       const reasonIdx = getIdx(['reason', 'remarks', 'noidateamremarks', 'notes']);
 
@@ -120,28 +143,32 @@ export const ManifestImportModal: React.FC<ManifestImportModalProps> = ({
         const row = rawRows[r];
         if (!row || row.length === 0) continue;
 
-        const isbn = isbnIdx !== -1 ? String(row[isbnIdx] || '').trim() : '';
+        const isbn = isbnIdx !== -1 ? cleanCell(row[isbnIdx]) : '';
         if (!isbn || isbn.toLowerCase() === 'isbn') continue;
 
-        const rawLot = lotIdx !== -1 ? String(row[lotIdx] || '').trim() : '';
+        const rawLot = lotIdx !== -1 ? cleanCell(row[lotIdx]) : '';
         const lotNumber = rawLot || inferredSheetLot || (sheetName.toLowerCase().includes('lot') ? sheetName : '');
-        const boxNumber = boxIdx !== -1 ? String(row[boxIdx] || '').trim() : '';
-        const title = titleIdx !== -1 ? String(row[titleIdx] || '').trim() : '';
-        const author = authorIdx !== -1 ? String(row[authorIdx] || '').trim() : '';
-        const publisher = publisherIdx !== -1 ? String(row[publisherIdx] || '').trim() : '';
-        const printIssn = issnIdx !== -1 ? String(row[issnIdx] || '').trim() : '';
-        const publicationYear = yearIdx !== -1 ? String(row[yearIdx] || '').trim() : '';
-        const volume = volIdx !== -1 ? String(row[volIdx] || '').trim() : '';
-        const issues = issuesIdx !== -1 ? String(row[issuesIdx] || '').trim() : '';
-        const sNo = sNoIdx !== -1 ? String(row[sNoIdx] || '').trim() : '';
-        const rawProject = projectIdx !== -1 ? String(row[projectIdx] || '').trim() : '';
-        const itemClient = isJaguarLot(lotNumber, rawProject) ? 'Jaguar' : 'Mustang';
+        const boxNumber = boxIdx !== -1 ? cleanCell(row[boxIdx]) : '';
+        const title = titleIdx !== -1 ? cleanCell(row[titleIdx]) : '';
+        const author = authorIdx !== -1 ? cleanCell(row[authorIdx]) : '';
+        const publisher = publisherIdx !== -1 ? cleanCell(row[publisherIdx]) : '';
+        const printIssn = issnIdx !== -1 ? cleanCell(row[issnIdx]) : '';
+        const publicationYear = yearIdx !== -1 ? cleanCell(row[yearIdx]) : '';
+        const volume = volIdx !== -1 ? cleanCell(row[volIdx]) : '';
+        const issues = issuesIdx !== -1 ? cleanCell(row[issuesIdx]) : '';
+        const parts = partsIdx !== -1 ? cleanCell(row[partsIdx]) : '';
+        const order = orderIdx !== -1 ? cleanCell(row[orderIdx]) : '';
+        const sNo = sNoIdx !== -1 ? cleanCell(row[sNoIdx]) : '';
+        const rawProject = projectIdx !== -1 ? cleanCell(row[projectIdx]) : '';
+        const itemClient = lotNumber.toLowerCase().includes('j')
+          ? 'Jaguar'
+          : (isJaguarLot(lotNumber, rawProject) ? 'Jaguar' : 'Mustang');
 
         let isProcessable = true;
         let reason = '';
 
         if (statusIdx !== -1) {
-          const rawStatus = String(row[statusIdx] || '').trim().toLowerCase();
+          const rawStatus = cleanCell(row[statusIdx]).toLowerCase();
           if (
             rawStatus === 'false' ||
             rawStatus === 'no' ||
@@ -157,7 +184,7 @@ export const ManifestImportModal: React.FC<ManifestImportModalProps> = ({
         }
 
         if (reasonIdx !== -1) {
-          reason = String(row[reasonIdx] || '').trim();
+          reason = cleanCell(row[reasonIdx]);
         }
 
         allItems.push({
@@ -172,6 +199,8 @@ export const ManifestImportModal: React.FC<ManifestImportModalProps> = ({
           publicationYear,
           volume,
           issues,
+          parts,
+          order,
           client: itemClient,
           isProcessable,
           reason,
@@ -234,6 +263,13 @@ export const ManifestImportModal: React.FC<ManifestImportModalProps> = ({
     let projectIdx = -1;
     let titleIdx = -1;
     let authorIdx = -1;
+    let publisherIdx = -1;
+    let issnIdx = -1;
+    let yearIdx = -1;
+    let volIdx = -1;
+    let issuesIdx = -1;
+    let partsIdx = -1;
+    let orderIdx = -1;
     let statusIdx = -1;
     let reasonIdx = -1;
 
@@ -251,6 +287,27 @@ export const ManifestImportModal: React.FC<ManifestImportModalProps> = ({
       } else if (cleanH.includes('project') || cleanH.includes('client')) {
         projectIdx = idx;
         hasHeader = true;
+      } else if (cleanH.includes('publisher')) {
+        publisherIdx = idx;
+        hasHeader = true;
+      } else if (cleanH.includes('issn')) {
+        issnIdx = idx;
+        hasHeader = true;
+      } else if ((cleanH === 'year' || cleanH.includes('publicationyear') || cleanH.includes('pubyear')) && !cleanH.includes('import')) {
+        yearIdx = idx;
+        hasHeader = true;
+      } else if (cleanH === 'volume' || cleanH === 'vol' || cleanH === 'volno') {
+        volIdx = idx;
+        hasHeader = true;
+      } else if ((cleanH === 'issues' || cleanH === 'issue' || cleanH === 'issueno' || cleanH === 'iss') && !cleanH.includes('status') && !cleanH.includes('remark') && !cleanH.includes('reason')) {
+        issuesIdx = idx;
+        hasHeader = true;
+      } else if (cleanH === 'parts' || cleanH === 'part' || cleanH.includes('totalparts')) {
+        partsIdx = idx;
+        hasHeader = true;
+      } else if (cleanH === 'order' || cleanH === 'orderno' || cleanH === 'ordername') {
+        orderIdx = idx;
+        hasHeader = true;
       } else if (cleanH.includes('title') || cleanH.includes('journal') || cleanH.includes('book')) {
         titleIdx = idx;
         hasHeader = true;
@@ -260,7 +317,7 @@ export const ManifestImportModal: React.FC<ManifestImportModalProps> = ({
       } else if (cleanH.includes('status') || cleanH.includes('processable') || cleanH.includes('eligible') || cleanH.includes('allowed')) {
         statusIdx = idx;
         hasHeader = true;
-      } else if (cleanH.includes('reason') || cleanH.includes('notes') || cleanH.includes('comment') || cleanH.includes('remarks') || cleanH.includes('issue')) {
+      } else if (cleanH.includes('reason') || cleanH.includes('notes') || cleanH.includes('comment') || cleanH.includes('remarks')) {
         reasonIdx = idx;
         hasHeader = true;
       }
@@ -268,18 +325,31 @@ export const ManifestImportModal: React.FC<ManifestImportModalProps> = ({
 
     const dataRows = hasHeader ? lines.slice(1) : lines;
     const items: ManifestItem[] = [];
+    const cleanTok = (v: string | undefined) => {
+      const s = (v || '').trim();
+      return !s || s.toLowerCase() === 'null' || s.toLowerCase() === 'undefined' ? '' : s;
+    };
 
     for (const line of dataRows) {
       const tokens = parseCsvLine(line, delimiter).map(t => t.replace(/^["']|["']$/g, '').trim());
       const isbn = (tokens[isbnIdx] || '').replace(/[^0-9A-Za-z_-]/g, '').trim();
       if (!isbn || isbn.toLowerCase() === 'isbn') continue;
 
-      const lotNumber = lotIdx >= 0 ? (tokens[lotIdx] || '').trim() : '';
-      const boxNumber = boxIdx >= 0 ? (tokens[boxIdx] || '').trim() : '';
-      const rawProject = projectIdx >= 0 ? (tokens[projectIdx] || '').trim() : '';
-      const title = titleIdx >= 0 ? (tokens[titleIdx] || '').trim() : '';
-      const author = authorIdx >= 0 ? (tokens[authorIdx] || '').trim() : '';
-      const itemClient = isJaguarLot(lotNumber, rawProject) ? 'Jaguar' : 'Mustang';
+      const lotNumber = lotIdx >= 0 ? cleanTok(tokens[lotIdx]) : '';
+      const boxNumber = boxIdx >= 0 ? cleanTok(tokens[boxIdx]) : '';
+      const rawProject = projectIdx >= 0 ? cleanTok(tokens[projectIdx]) : '';
+      const title = titleIdx >= 0 ? cleanTok(tokens[titleIdx]) : '';
+      const author = authorIdx >= 0 ? cleanTok(tokens[authorIdx]) : '';
+      const publisher = publisherIdx >= 0 ? cleanTok(tokens[publisherIdx]) : '';
+      const printIssn = issnIdx >= 0 ? cleanTok(tokens[issnIdx]) : '';
+      const publicationYear = yearIdx >= 0 ? cleanTok(tokens[yearIdx]) : '';
+      const volume = volIdx >= 0 ? cleanTok(tokens[volIdx]) : '';
+      const issues = issuesIdx >= 0 ? cleanTok(tokens[issuesIdx]) : '';
+      const parts = partsIdx >= 0 ? cleanTok(tokens[partsIdx]) : '';
+      const order = orderIdx >= 0 ? cleanTok(tokens[orderIdx]) : '';
+      const itemClient = lotNumber.toLowerCase().includes('j')
+        ? 'Jaguar'
+        : (isJaguarLot(lotNumber, rawProject) ? 'Jaguar' : 'Mustang');
 
       let isProcessable = true;
       let reason = '';
@@ -298,7 +368,7 @@ export const ManifestImportModal: React.FC<ManifestImportModalProps> = ({
       }
 
       if (reasonIdx >= 0) {
-        reason = (tokens[reasonIdx] || '').trim();
+        reason = cleanTok(tokens[reasonIdx]);
       }
 
       items.push({
@@ -307,6 +377,13 @@ export const ManifestImportModal: React.FC<ManifestImportModalProps> = ({
         boxNumber,
         title,
         author,
+        publisher,
+        printIssn,
+        publicationYear,
+        volume,
+        issues,
+        parts,
+        order,
         client: itemClient,
         isProcessable,
         reason,

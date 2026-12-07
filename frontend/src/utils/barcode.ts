@@ -224,15 +224,64 @@ function getOrBuildManifestIndex(manifestItems: ManifestItem[]): ManifestIndex {
   return index;
 }
 
+function isCleanBibValue(val: unknown): boolean {
+  if (val === undefined || val === null) return false;
+  const s = String(val).trim();
+  return s !== '' && s.toLowerCase() !== 'null' && s.toLowerCase() !== 'undefined';
+}
+
+function scoreBibRichness(item: ManifestItem): number {
+  return (
+    (isCleanBibValue(item.publicationYear) ? 2 : 0) +
+    (isCleanBibValue(item.volume) ? 2 : 0) +
+    (isCleanBibValue(item.issues) ? 2 : 0) +
+    (isCleanBibValue(item.publisher) ? 1 : 0) +
+    (isCleanBibValue(item.printIssn) ? 1 : 0) +
+    (isCleanBibValue(item.title) ? 1 : 0)
+  );
+}
+
 function pickClientPreferred(candidates: ManifestItem[] | undefined, targetClientLower: string | null): ManifestItem | null {
   if (!candidates || candidates.length === 0) return null;
-  if (!targetClientLower) return candidates[0];
-  for (let i = 0; i < candidates.length; i++) {
-    const item = candidates[i];
-    const itemClient = (item.client || (isJaguarLot(item.lotNumber, (item as any).project, item.client) ? 'Jaguar' : 'Mustang')).toLowerCase();
-    if (itemClient === targetClientLower) return item;
+
+  let pool = candidates;
+  if (targetClientLower) {
+    const clientMatches = candidates.filter(item => {
+      const itemClient = (item.client || (isJaguarLot(item.lotNumber, (item as any).project, item.client) ? 'Jaguar' : 'Mustang')).toLowerCase();
+      return itemClient === targetClientLower;
+    });
+    if (clientMatches.length > 0) pool = clientMatches;
   }
-  return candidates[0];
+
+  // Prefer the most complete bibliographic entry (breaking ties by latest imported)
+  let best = pool[pool.length - 1];
+  let bestScore = scoreBibRichness(best);
+  for (let i = pool.length - 2; i >= 0; i--) {
+    const sc = scoreBibRichness(pool[i]);
+    if (sc > bestScore) {
+      best = pool[i];
+      bestScore = sc;
+    }
+  }
+
+  if (candidates.length === 1) return best;
+
+  // Fill any missing bibliographic fields from sibling manifest records of the same ISBN
+  const enriched: ManifestItem = { ...best };
+  const fillKeys: Array<keyof ManifestItem> = [
+    'title', 'author', 'publisher', 'printIssn', 'publicationYear', 'volume', 'issues', 'parts', 'order', 'lotNumber', 'boxNumber'
+  ];
+  for (const key of fillKeys) {
+    if (!isCleanBibValue(enriched[key])) {
+      for (let i = candidates.length - 1; i >= 0; i--) {
+        if (isCleanBibValue(candidates[i][key])) {
+          (enriched as any)[key] = String(candidates[i][key]).trim();
+          break;
+        }
+      }
+    }
+  }
+  return enriched;
 }
 
 /**
