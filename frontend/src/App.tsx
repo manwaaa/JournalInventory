@@ -792,10 +792,14 @@ export function App() {
       return;
     }
 
-    // Safeguard: If previous session was completed, ensure S3 direct upload is dispatched
+    // Safeguard: If previous session had all 7 shots complete, ensure S3 direct upload is dispatched
     const prevIsbn = activeIsbnRef.current || activeIsbn;
     const prevStep = currentStepRef.current || currentStep;
-    if (prevIsbn && prevStep === 'COMPLETE' && prevIsbn !== clean) {
+    const prevShots = shotsRef.current;
+    const prevHasAll7Shots = Boolean(
+      prevShots[1] && prevShots[2] && prevShots[3] && prevShots[4] && prevShots[5] && prevShots[6] && prevShots[7]
+    );
+    if (prevIsbn && prevStep === 'COMPLETE' && prevHasAll7Shots && prevIsbn !== clean) {
       const prevBase = prevIsbn.replace(/(_Copy\d+|_Part\d+)+$/i, '');
       const cleanBase = clean.replace(/(_Copy\d+|_Part\d+)+$/i, '');
       const isConvertingToPart = prevBase === cleanBase && !prevIsbn.includes('_Part') && (Boolean(targetIdentifier?.includes('_Part')) || partNumber !== undefined);
@@ -1293,21 +1297,15 @@ export function App() {
         setMetadata(data.metadata);
       }
 
-      // Detect if user has finished capturing all required images
+      // Detect if ALL 7 required images (Box A, Box B, and Shots 3-7) are present before uploading to S3
       const hasAllBookPhotos = Boolean(
         updatedShots[3] && updatedShots[4] && updatedShots[5] && updatedShots[6] && updatedShots[7]
       );
-      const isFinishedNow = Boolean(
-        data.isComplete ||
-        (updatedShots[1] && updatedShots[2] && hasAllBookPhotos) ||
-        (stationRole === 'book_level' && hasAllBookPhotos) ||
-        (stationRole === 'box_spine' && updatedShots[1] && updatedShots[2] && updatedShots[4]) ||
-        (stationRole === 'box_level' && updatedShots[1] && updatedShots[2])
-      );
+      const hasAll7Photos = Boolean(updatedShots[1] && updatedShots[2] && hasAllBookPhotos);
 
-      // DIRECT S3 TRANSMISSION: Once capturing is complete, immediately upload all images to S3
-      if (isFinishedNow && activeIsbn) {
-        console.log(`[S3 Direct Sync] Finished capturing all images for ${activeIsbn}. Sending directly to S3...`);
+      // DIRECT S3 TRANSMISSION: Only upload when all 7/7 shots are present (never upload partial 2/7, 5/7, or 6/7 folders)
+      if (hasAll7Photos && activeIsbn) {
+        console.log(`[S3 Direct Sync] Finished capturing all 7/7 images for ${activeIsbn}. Sending directly to S3...`);
         fetch('/api/s3/upload-isbn', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1670,9 +1668,12 @@ export function App() {
       }
     }
 
-    // Automatically trigger S3 upload in background ONLY IF the journal verification is 100% complete
+    // Automatically trigger S3 upload in background ONLY IF all 7/7 verification photos exist
     const curIsbn = activeIsbnRef.current || activeIsbn;
-    if (curIsbn && isSessionComplete) {
+    const hasAll7ForNext = Boolean(
+      currentShots[1] && currentShots[2] && currentShots[3] && currentShots[4] && currentShots[5] && currentShots[6] && currentShots[7]
+    );
+    if (curIsbn && isSessionComplete && hasAll7ForNext) {
       fetch('/api/s3/upload-isbn', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

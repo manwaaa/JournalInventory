@@ -15,7 +15,7 @@ import https from 'https';
 import zlib from 'zlib';
 import { Worker } from 'worker_threads';
 import selfsigned from 'selfsigned';
-import { S3Client, PutObjectCommand, HeadBucketCommand, ListObjectsV2Command, GetObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, PutObjectCommand, HeadBucketCommand, ListObjectsV2Command, GetObjectCommand, DeleteObjectCommand, DeleteObjectsCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import XLSX from 'xlsx';
 
@@ -177,8 +177,18 @@ function getPartNumber(identifier) {
 }
 
 // Determines whether a lot number, project or client denotes client Jaguar
-// Key rule: Lot number with letter 'J' or 'j' (e.g. Lot-156J, 156J) = Jaguar
+// Key rule: Lot number with letter 'J' or 'j' (e.g. Lot-156J, Lot-160J) = Jaguar;
+// explicit non-J lots (e.g. Lot 140, Lot-142, Lot-151) are strictly Mustang and NEVER fall back to activeClient.
 function isJaguarLot(lotNumber, project, client) {
+  if (lotNumber) {
+    const clean = String(lotNumber).trim().toLowerCase();
+    if (clean && clean !== 'unassigned' && clean !== 'unassigned lot') {
+      if (clean.includes('j')) return true;
+      if (client && client.toLowerCase() === 'jaguar') return true;
+      if (project && /jaguar/i.test(project)) return true;
+      return false;
+    }
+  }
   if (client) {
     if (client.toLowerCase() === 'jaguar') return true;
     if (client.toLowerCase() === 'mustang') return false;
@@ -187,40 +197,37 @@ function isJaguarLot(lotNumber, project, client) {
     if (/jaguar/i.test(project)) return true;
     if (/mustang/i.test(project)) return false;
   }
-  if (lotNumber) {
-    const clean = String(lotNumber).trim().toLowerCase();
-    if (clean.includes('j')) return true;
-  }
-  if (config?.activeClient && /jaguar/i.test(config.activeClient)) {
-    return true;
-  }
   return false;
 }
 
 // Helper: Resolve which client (Jaguar vs Mustang) an ISBN belongs to
-function getItemClient(identifier, metadata = null) {
+function getItemClient(identifier, metadata = null, folderPath = null) {
   const cleanId = sanitizeIsbn(identifier);
   if (!cleanId) return config?.activeClient || 'Mustang';
   const base = getBaseIsbn(cleanId);
-  const manifestMatch = typeof findManifestItem === 'function' ? (findManifestItem(base) || findManifestItem(cleanId)) : null;
-  const resolvedLot = metadata?.lotNumber || manifestMatch?.lotNumber || '';
+  // Look up manifest without biasing toward activeClient so Mustang lots aren't masked while in Jaguar mode
+  const manifestMatch = typeof findManifestItem === 'function' ? (findManifestItem(base, null) || findManifestItem(cleanId, null)) : null;
+  const resolvedLot = (manifestMatch?.lotNumber && !isUnassignedLot(manifestMatch.lotNumber))
+    ? manifestMatch.lotNumber
+    : (metadata?.lotNumber || manifestMatch?.lotNumber || '');
   const resolvedProject = metadata?.project || manifestMatch?.project || '';
-  const resolvedClient = metadata?.client || manifestMatch?.client || '';
+  const resolvedClient = (manifestMatch?.client && !isUnassignedLot(manifestMatch?.lotNumber))
+    ? manifestMatch.client
+    : (metadata?.client || manifestMatch?.client || '');
 
-  if (isJaguarLot(resolvedLot, resolvedProject, resolvedClient)) {
-    return 'Jaguar';
+  // 1. Explicit non-unassigned Lot number is authoritative (Lot with 'J' = Jaguar, non-J Lot = Mustang)
+  if (resolvedLot && !isUnassignedLot(resolvedLot)) {
+    return isJaguarLot(resolvedLot, resolvedProject, resolvedClient) ? 'Jaguar' : 'Mustang';
   }
-  if (resolvedClient && /mustang/i.test(resolvedClient)) {
-    return 'Mustang';
-  }
-  if (resolvedProject && /mustang/i.test(resolvedProject)) {
-    return 'Mustang';
-  }
+  if (resolvedClient && /jaguar/i.test(resolvedClient)) return 'Jaguar';
+  if (resolvedClient && /mustang/i.test(resolvedClient)) return 'Mustang';
+  if (resolvedProject && /jaguar/i.test(resolvedProject)) return 'Jaguar';
+  if (resolvedProject && /mustang/i.test(resolvedProject)) return 'Mustang';
   if (resolvedClient && config?.clientProfiles && config.clientProfiles[resolvedClient]) {
     return resolvedClient;
   }
 
-  // Fast direct check of .metadata files on disk without calling readIsbnMetadata (avoids any recursion)
+  // 2. Fast direct check of .metadata files on disk without calling readIsbnMetadata (avoids any recursion)
   try {
     const candidateMetaDirs = [
       path.join(config.storagePath, '.metadata')
@@ -234,21 +241,15 @@ function getItemClient(identifier, metadata = null) {
       }
     }
     for (const mDir of candidateMetaDirs) {
-      const f1 = path.join(mDir, `${cleanId}.json`);
-      if (fs.existsSync(f1)) {
-        const m = fs.readJsonSync(f1);
-        if (m) {
-          if (isJaguarLot(m.lotNumber, m.project, m.client)) return 'Jaguar';
-          if (m.client && /mustang/i.test(m.client)) return 'Mustang';
-          if (m.client && config?.clientProfiles?.[m.client]) return m.client;
-        }
-      }
-      if (base !== cleanId) {
-        const f2 = path.join(mDir, `${base}.json`);
-        if (fs.existsSync(f2)) {
-          const m = fs.readJsonSync(f2);
+      for (const idToCheck of (base !== cleanId ? [cleanId, base] : [cleanId])) {
+        const fPath = path.join(mDir, `${idToCheck}.json`);
+        if (fs.existsSync(fPath)) {
+          const m = fs.readJsonSync(fPath);
           if (m) {
-            if (isJaguarLot(m.lotNumber, m.project, m.client)) return 'Jaguar';
+            if (m.lotNumber && !isUnassignedLot(m.lotNumber)) {
+              return isJaguarLot(m.lotNumber, m.project, m.client) ? 'Jaguar' : 'Mustang';
+            }
+            if (m.client && /jaguar/i.test(m.client)) return 'Jaguar';
             if (m.client && /mustang/i.test(m.client)) return 'Mustang';
             if (m.client && config?.clientProfiles?.[m.client]) return m.client;
           }
@@ -256,6 +257,21 @@ function getItemClient(identifier, metadata = null) {
       }
     }
   } catch (e) {}
+
+  // 3. Respect physical storage folder client isolation (e.g. C:\Journal_Proofs\Mustang vs \Jaguar)
+  if (folderPath) {
+    const normFolder = path.normalize(folderPath).toLowerCase();
+    const mustangStorage = config.clientProfiles?.Mustang?.storagePath
+      ? path.normalize(config.clientProfiles.Mustang.storagePath).toLowerCase()
+      : '';
+    const jaguarStorage = config.clientProfiles?.Jaguar?.storagePath
+      ? path.normalize(config.clientProfiles.Jaguar.storagePath).toLowerCase()
+      : '';
+    if (mustangStorage && normFolder.startsWith(mustangStorage + path.sep)) return 'Mustang';
+    if (jaguarStorage && normFolder.startsWith(jaguarStorage + path.sep)) return 'Jaguar';
+    if (normFolder.includes(`${path.sep}mustang${path.sep}`)) return 'Mustang';
+    if (normFolder.includes(`${path.sep}jaguar${path.sep}`)) return 'Jaguar';
+  }
 
   return config?.activeClient || 'Mustang';
 }
@@ -3376,23 +3392,41 @@ async function uploadIsbnToS3(cleanIsbn, customConfig = {}) {
       throw new Error(`No local folder found for ISBN ${cleanIsbn}`);
     }
 
-    // Ensure box shots (Shot 1 & Shot 2) are inherited before checking completeness or uploading
+    // Ensure box shots (Shot 1 & Shot 2) are pulled from Box Source peers & inherited before checking completeness or uploading
     let meta = readIsbnMetadata(cleanIsbn);
     const baseIsbn = getBaseIsbn(cleanIsbn);
-    const manifestMatch = findManifestItem(baseIsbn) || findManifestItem(cleanIsbn);
-    const resolvedLot = meta?.lotNumber || manifestMatch?.lotNumber || '';
-    const resolvedBox = meta?.boxNumber || manifestMatch?.boxNumber || '';
+    const manifestMatch = findManifestItem(baseIsbn, null) || findManifestItem(cleanIsbn, null);
+    const resolvedLot = (manifestMatch?.lotNumber && !isUnassignedLot(manifestMatch.lotNumber))
+      ? manifestMatch.lotNumber
+      : (meta?.lotNumber || manifestMatch?.lotNumber || '');
+    const resolvedBox = (manifestMatch?.boxNumber && canonicalizeBoxNumber(manifestMatch.boxNumber))
+      ? manifestMatch.boxNumber
+      : (meta?.boxNumber || manifestMatch?.boxNumber || '');
     if (resolvedBox && (!findShotFileInFolder(folderPath, 1, cleanIsbn) || !findShotFileInFolder(folderPath, 2, cleanIsbn))) {
+      await pullSingleBoxShotsFromPeer(resolvedLot, resolvedBox).catch(() => {});
       await applyBoxShotsToIsbn(cleanIsbn, resolvedLot, resolvedBox, folderPath).catch(() => {});
       meta = readIsbnMetadata(cleanIsbn) || meta;
     }
 
-    const itemClient = getItemClient(cleanIsbn, meta);
+    const itemClient = getItemClient(cleanIsbn, meta, folderPath);
     const eff = getEffectiveS3Config(customConfig, itemClient);
     const targetBucket = eff.s3Bucket;
     const targetRegion = eff.s3Region;
-    let prefix = (customConfig.s3Prefix || eff.s3Prefix || (itemClient === 'Jaguar' ? 'Phase-09/Lot-156J/' : 'innoscanmussgp1/JournalVerificationImages/')).trim();
+    let prefix = (customConfig.s3Prefix || eff.s3Prefix || (itemClient === 'Jaguar' ? 'Phase-09/Lot-160J/' : 'innoscanmussgp1/JournalVerificationImages/')).trim();
     if (prefix && !prefix.endsWith('/')) prefix += '/';
+
+    // Strict cross-client bucket guard: never upload Mustang items to a Jaguar bucket or vice versa
+    const bucketIsJaguar = targetBucket.toLowerCase().includes('jag');
+    const bucketIsMustang = targetBucket.toLowerCase().includes('mussgp') || targetBucket.toLowerCase().includes('mustang');
+    if (itemClient === 'Mustang' && bucketIsJaguar) {
+      throw new Error(`Cross-client upload blocked: ISBN ${cleanIsbn} (Lot: ${resolvedLot || 'Mustang'}) belongs to Mustang and cannot be uploaded to Jaguar bucket (${targetBucket}).`);
+    }
+    if (itemClient === 'Jaguar' && bucketIsMustang) {
+      throw new Error(`Cross-client upload blocked: ISBN ${cleanIsbn} (Lot: ${resolvedLot || 'Jaguar'}) belongs to Jaguar and cannot be uploaded to Mustang bucket (${targetBucket}).`);
+    }
+    if (itemClient === 'Jaguar' && manifestData?.items?.length > 0 && !manifestMatch && !customConfig.forceUpload) {
+      throw new Error(`Upload blocked: ISBN ${cleanIsbn} is not in the uploaded manifest and will not be auto-uploaded to Jaguar S3.`);
+    }
 
     const s3 = getS3Client(eff);
 
@@ -3477,16 +3511,10 @@ async function uploadIsbnToS3(cleanIsbn, customConfig = {}) {
       }
     }
 
-    const hasFrontCover = Boolean(findShotFileInFolder(folderPath, 3, cleanIsbn));
-    const hasSpine = Boolean(findShotFileInFolder(folderPath, 4, cleanIsbn));
-    const hasTitlePage = Boolean(findShotFileInFolder(folderPath, 5, cleanIsbn));
-    const hasEditionNotice = Boolean(findShotFileInFolder(folderPath, 6, cleanIsbn));
-    const hasBackCover = Boolean(findShotFileInFolder(folderPath, 7, cleanIsbn));
-    const hasAllBookShots = hasFrontCover && hasSpine && hasTitlePage && hasEditionNotice && hasBackCover;
-
-    const isComplete = shotsCount >= 7 || hasAllBookShots || Boolean(customConfig.forceUpload);
+    // Strict 7/7 completeness check: all 7 shots (Box A, Box B, Front, Spine, Title, Edition, Back) are required before S3 upload
+    const isComplete = shotsCount >= 7 || Boolean(customConfig.forceUpload);
     if (!isComplete) {
-      throw new Error(`Journal verification for ISBN ${cleanIsbn} is incomplete (${shotsCount}/7 shots). All required pictures (including Front Cover & Spine) must be captured before sending to S3.`);
+      throw new Error(`Journal verification for ISBN ${cleanIsbn} is incomplete (${shotsCount}/7 shots). All 7 required pictures (Box A, Box B, and Shots 3–7) must be present before sending to S3.`);
     }
 
     const uploadedFiles = [];
@@ -3494,29 +3522,87 @@ async function uploadIsbnToS3(cleanIsbn, customConfig = {}) {
     // Determine capture date for this specific ISBN
     const captureDate = getIsbnCaptureDate(cleanIsbn, folderPath, meta);
 
-    // Build S3 folder key incorporating the capture date
+    // Build S3 folder key incorporating the item's actual lot and capture date
     let s3FolderPrefix = prefix;
 
     // Support placeholders {lot} / {lotNumber} and {project}
     if (/\{lot(?:number)?\}/i.test(s3FolderPrefix) && resolvedLot) {
       s3FolderPrefix = s3FolderPrefix.replace(/\{lot(?:number)?\}/gi, resolvedLot);
+    } else if (itemClient === 'Jaguar' && resolvedLot && !isUnassignedLot(resolvedLot) && /j/i.test(resolvedLot)) {
+      // Prevent cross-lot leakage (e.g. Lot-159J books uploading into hardcoded Phase-09/Lot-160J/ prefix)
+      s3FolderPrefix = s3FolderPrefix.replace(/(Phase-\d+\/)Lot-[^/]+\//i, `$1${resolvedLot.trim()}/`);
     }
     if (/\{project\}/i.test(s3FolderPrefix) && manifestMatch?.project) {
       s3FolderPrefix = s3FolderPrefix.replace(/\{project\}/gi, manifestMatch.project);
     }
 
     // Incorporate capture date
+    let effectiveCaptureDate = captureDate;
     if (/\{date\}/i.test(s3FolderPrefix)) {
-      s3FolderPrefix = s3FolderPrefix.replace(/\{date\}/gi, captureDate);
+      s3FolderPrefix = s3FolderPrefix.replace(/\{date\}/gi, effectiveCaptureDate);
     } else if (/\/\d{4}-\d{2}-\d{2}\/$/.test(s3FolderPrefix)) {
       // If prefix already ends with an explicit date folder, substitute with the ISBN's actual capture date
-      s3FolderPrefix = s3FolderPrefix.replace(/\/\d{4}-\d{2}-\d{2}\/$/, `/${captureDate}/`);
+      s3FolderPrefix = s3FolderPrefix.replace(/\/\d{4}-\d{2}-\d{2}\/$/, `/${effectiveCaptureDate}/`);
     } else {
       // Otherwise automatically append the capture date subfolder
-      s3FolderPrefix = `${s3FolderPrefix}${captureDate}/`;
+      s3FolderPrefix = `${s3FolderPrefix}${effectiveCaptureDate}/`;
     }
 
     if (!s3FolderPrefix.endsWith('/')) s3FolderPrefix += '/';
+
+    // Preserve the ORIGINAL Shots 3-7 capture date folder on S3:
+    // If this ISBN already exists under an earlier date folder in the same lot (e.g. captured on PC 2 on 2026-12-03
+    // and later synced to another PC on 2026-12-09), ALWAYS reuse that earliest original capture date folder
+    // instead of creating a duplicate folder under a later date.
+    const lotDateParentPrefix = s3FolderPrefix.replace(/\d{4}-\d{2}-\d{2}\/$/, '');
+    const duplicateLaterPrefixesToPurge = [];
+    try {
+      if (lotDateParentPrefix && lotDateParentPrefix !== s3FolderPrefix) {
+        const dateListRes = await s3.send(new ListObjectsV2Command({
+          Bucket: targetBucket,
+          Prefix: lotDateParentPrefix,
+          Delimiter: '/'
+        }));
+        const allDatePrefixes = (dateListRes.CommonPrefixes || [])
+          .map(p => p.Prefix)
+          .filter(p => p && /\d{4}-\d{2}-\d{2}\/$/.test(p))
+          .sort(); // ascending YYYY-MM-DD (earliest date first)
+
+        const matchingDatePrefixes = [];
+        for (const dp of allDatePrefixes) {
+          const checkRes = await s3.send(new ListObjectsV2Command({
+            Bucket: targetBucket,
+            Prefix: `${dp}${baseIsbn}/`,
+            MaxKeys: 1
+          }));
+          if (checkRes.Contents && checkRes.Contents.length > 0) {
+            matchingDatePrefixes.push(dp);
+          }
+        }
+
+        if (matchingDatePrefixes.length > 0) {
+          const earliestExisting = matchingDatePrefixes[0];
+          const earliestDateMatch = earliestExisting.match(/(\d{4}-\d{2}-\d{2})\/$/);
+          const earliestDateStr = earliestDateMatch ? earliestDateMatch[1] : effectiveCaptureDate;
+
+          // Keep the earliest date folder (original Shots 3-7 capture date)
+          if (earliestDateStr <= effectiveCaptureDate) {
+            if (earliestExisting !== s3FolderPrefix) {
+              console.log(`[S3 Date Lock] Reusing original Shots 3-7 capture date folder ${earliestExisting}${baseIsbn}/ instead of creating duplicate under ${s3FolderPrefix}`);
+            }
+            s3FolderPrefix = earliestExisting;
+            effectiveCaptureDate = earliestDateStr;
+          }
+
+          // Mark any other sibling date folders for this ISBN as duplicates to purge after upload
+          for (const mp of matchingDatePrefixes) {
+            if (mp !== s3FolderPrefix) duplicateLaterPrefixesToPurge.push(mp);
+          }
+        }
+      }
+    } catch (dateLockErr) {
+      console.warn(`[S3 Date Lock] Warning checking existing date folders for ${baseIsbn}:`, dateLockErr.message);
+    }
 
     // In multi-part sets, all parts are stored in 1 single base ISBN folder, not separated folders
     const s3BaseFolderKey = `${s3FolderPrefix}${baseIsbn}`;
@@ -3636,6 +3722,32 @@ async function uploadIsbnToS3(cleanIsbn, customConfig = {}) {
     }
 
     const s3FolderUri = `s3://${targetBucket}/${s3BaseFolderKey}/`;
+
+    // Purge any duplicate sibling date folders detected earlier (always keeping the earliest original Shots 3-7 capture date folder)
+    if (duplicateLaterPrefixesToPurge.length > 0) {
+      try {
+        for (const dupDatePrefix of duplicateLaterPrefixesToPurge) {
+          const dupIsbnPrefix = `${dupDatePrefix}${baseIsbn}/`;
+          const dupObjsRes = await s3.send(new ListObjectsV2Command({
+            Bucket: targetBucket,
+            Prefix: dupIsbnPrefix
+          }));
+          const dupKeys = (dupObjsRes.Contents || []).map(o => o.Key).filter(Boolean);
+          if (dupKeys.length > 0) {
+            await s3.send(new DeleteObjectsCommand({
+              Bucket: targetBucket,
+              Delete: {
+                Objects: dupKeys.map(Key => ({ Key })),
+                Quiet: true
+              }
+            }));
+            console.log(`[S3 Dedupe Guard] Purged duplicate folder s3://${targetBucket}/${dupIsbnPrefix} (${dupKeys.length} objects) — kept original date ${s3FolderUri}`);
+          }
+        }
+      } catch (dedupeErr) {
+        console.warn(`[S3 Dedupe Guard] Warning purging duplicate date folders for ${baseIsbn}:`, dedupeErr.message);
+      }
+    }
     
     // Choose best shareable link (generate pre-signed URL for the primary cover photo)
     const mainPhoto = uploadedFiles.find(f => f.filename.includes('front cover') || f.filename.includes('box') || f.filename.endsWith('.jpg'));
@@ -3664,7 +3776,7 @@ async function uploadIsbnToS3(cleanIsbn, customConfig = {}) {
       uploadedAt: new Date().toISOString(),
       bucket: targetBucket,
       region: targetRegion,
-      captureDate,
+      captureDate: effectiveCaptureDate,
       s3FolderUri,
       shareableLink,
       fileCount: uploadedFiles.length,
@@ -3682,7 +3794,7 @@ async function uploadIsbnToS3(cleanIsbn, customConfig = {}) {
           uploadedAt: metadata.s3Upload.uploadedAt,
           bucket: targetBucket,
           region: targetRegion,
-          captureDate,
+          captureDate: effectiveCaptureDate,
           s3FolderUri,
           shareableLink,
           fileCount: uploadedFiles.length,
@@ -3702,14 +3814,14 @@ async function uploadIsbnToS3(cleanIsbn, customConfig = {}) {
       s3Upload: metadata.s3Upload
     });
 
-    console.log(`[S3 Auto-Upload] Verification for ${cleanIsbn} fully synchronized to ${s3FolderUri} (Capture Date: ${captureDate})`);
+    console.log(`[S3 Auto-Upload] Verification for ${cleanIsbn} fully synchronized to ${s3FolderUri} (Capture Date: ${effectiveCaptureDate})`);
 
     return {
       success: true,
       isbn: cleanIsbn,
       bucket: targetBucket,
       region: targetRegion,
-      captureDate,
+      captureDate: effectiveCaptureDate,
       prefix: s3FolderPrefix,
       s3FolderUri,
       shareableLink,
@@ -3951,13 +4063,8 @@ async function scanAllPendingJournalsForS3(forceAll = false, manualTrigger = fal
             for (let s = 1; s <= 7; s++) {
               if (findShotFileInFolder(folderPath, s, p.identifier)) pShotsFound++;
             }
-            const pHasFrontCover = Boolean(findShotFileInFolder(folderPath, 3, p.identifier, allFiles));
-            const pHasSpine = Boolean(findShotFileInFolder(folderPath, 4, p.identifier, allFiles));
-            const pHasTitlePage = Boolean(findShotFileInFolder(folderPath, 5, p.identifier, allFiles));
-            const pHasEditionNotice = Boolean(findShotFileInFolder(folderPath, 6, p.identifier, allFiles));
-            const pHasBackCover = Boolean(findShotFileInFolder(folderPath, 7, p.identifier, allFiles));
-            const pHasAllBookShots = pHasFrontCover && pHasSpine && pHasTitlePage && pHasEditionNotice && pHasBackCover;
-            const pComplete = pShotsFound >= 7 || pHasAllBookShots;
+            // Strict 7/7 rule: require all 7 shots (including Box A & Box B) before S3 upload
+            const pComplete = pShotsFound >= 7;
             const pHasUploaded = Boolean(pMeta?.s3Upload?.uploadedAt);
             const partTag = `_part${p.partNumber}`.toLowerCase();
             const partImageCount = imageFiles.filter(f => f.toLowerCase().includes(partTag)).length;
@@ -3976,7 +4083,7 @@ async function scanAllPendingJournalsForS3(forceAll = false, manualTrigger = fal
               }
             }
 
-            const pClient = getItemClient(p.identifier, pMeta);
+            const pClient = getItemClient(p.identifier, pMeta, folderPath);
             const pEff = getEffectiveS3Config({ forceUpload: forceAll, manualTrigger }, pClient);
             if (!pEff.isConfigured) continue;
             if (!pEff.s3Enabled && !manualTrigger && !forceAll) continue;
@@ -3996,7 +4103,7 @@ async function scanAllPendingJournalsForS3(forceAll = false, manualTrigger = fal
       const hasUploaded = Boolean(meta?.s3Upload?.uploadedAt);
       const uploadedFileCount = meta?.s3Upload?.fileCount || 0;
 
-      const itemClient = getItemClient(entry, meta);
+      const itemClient = getItemClient(entry, meta, folderPath);
       const itemEff = getEffectiveS3Config({ forceUpload: forceAll, manualTrigger }, itemClient);
       if (!itemEff.isConfigured) {
         continue;
@@ -4024,13 +4131,8 @@ async function scanAllPendingJournalsForS3(forceAll = false, manualTrigger = fal
       for (let s = 1; s <= 7; s++) {
         if (findShotFileInFolder(folderPath, s, entry, imageFiles)) shotsFound++;
       }
-      const hasFrontCover = Boolean(findShotFileInFolder(folderPath, 3, entry, imageFiles));
-      const hasSpine = Boolean(findShotFileInFolder(folderPath, 4, entry, imageFiles));
-      const hasTitlePage = Boolean(findShotFileInFolder(folderPath, 5, entry, imageFiles));
-      const hasEditionNotice = Boolean(findShotFileInFolder(folderPath, 6, entry, imageFiles));
-      const hasBackCover = Boolean(findShotFileInFolder(folderPath, 7, entry, imageFiles));
-      const hasAllBookShots = hasFrontCover && hasSpine && hasTitlePage && hasEditionNotice && hasBackCover;
-      const isComplete = shotsFound >= 7 || hasAllBookShots;
+      // Strict 7/7 rule: require all 7 shots (including Box A & Box B) before S3 upload
+      const isComplete = shotsFound >= 7;
 
       // Pictures are directed to S3 when completed only
       if (!isComplete) {
@@ -7607,13 +7709,8 @@ app.post('/api/capture/save-shot', async (req, res) => {
       if (findShotFileInFolder(folderPath, s, cleanIsbn)) actualShotsCount++;
     }
 
-    const hasFrontCover = Boolean(findShotFileInFolder(folderPath, 3, cleanIsbn));
-    const hasSpine = Boolean(findShotFileInFolder(folderPath, 4, cleanIsbn));
-    const hasTitlePage = Boolean(findShotFileInFolder(folderPath, 5, cleanIsbn));
-    const hasEditionNotice = Boolean(findShotFileInFolder(folderPath, 6, cleanIsbn));
-    const hasBackCover = Boolean(findShotFileInFolder(folderPath, 7, cleanIsbn));
-    const hasAllBookShots = hasFrontCover && hasSpine && hasTitlePage && hasEditionNotice && hasBackCover;
-    const isVerificationComplete = actualShotsCount >= 7 || hasAllBookShots;
+    // Strict 7/7 completeness: only mark complete & auto-upload to S3 when all 7 shots (Box A, Box B, and Shots 3–7) exist
+    const isVerificationComplete = actualShotsCount >= 7;
 
     if (isVerificationComplete && !metadata.isComplete) {
       metadata.isComplete = true;
@@ -7621,11 +7718,11 @@ app.post('/api/capture/save-shot', async (req, res) => {
       await saveIsbnMetadata(cleanIsbn, metadata);
     }
 
-    const itemClient = getItemClient(cleanIsbn, metadata);
+    const itemClient = getItemClient(cleanIsbn, metadata, folderPath);
     const itemEff = getEffectiveS3Config({}, itemClient);
 
     if (isVerificationComplete && itemEff.isConfigured && itemEff.s3Enabled) {
-      console.log(`[S3 Auto-Upload] Verification capture 100% complete for ${cleanIsbn} [${itemClient}] (${actualShotsCount} shots on disk). Directly sending all pictures to S3 (${itemEff.s3Bucket})...`);
+      console.log(`[S3 Auto-Upload] Verification capture 100% complete for ${cleanIsbn} [${itemClient}] (${actualShotsCount}/7 shots on disk). Directly sending all pictures to S3 (${itemEff.s3Bucket})...`);
       enqueueS3Upload(cleanIsbn, false, true);
     }
 
