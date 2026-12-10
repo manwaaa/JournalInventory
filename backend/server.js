@@ -13,6 +13,7 @@ import dgram from 'dgram';
 import http from 'http';
 import https from 'https';
 import zlib from 'zlib';
+import crypto from 'crypto';
 import { Worker } from 'worker_threads';
 import selfsigned from 'selfsigned';
 import { S3Client, PutObjectCommand, HeadBucketCommand, ListObjectsV2Command, GetObjectCommand, DeleteObjectCommand, DeleteObjectsCommand } from '@aws-sdk/client-s3';
@@ -2951,6 +2952,351 @@ app.delete('/api/manifest/:id?', (req, res) => {
 // System Endpoints
 // -------------------------------------------------------------
 // Health check endpoint for cloud monitoring, Render, keep-alive, and Multi-PC LAN Peer Discovery
+// -------------------------------------------------------------
+// Simple Operator User Authentication & Admin Approval
+// -------------------------------------------------------------
+const USERS_FILE = path.join(__dirname, 'data', 'users.json');
+const DEFAULT_ADMIN_USERNAMES = new Set(['manwa']);
+
+function normalizeUserRecord(u) {
+  const isDefaultAdmin = DEFAULT_ADMIN_USERNAMES.has(String(u.username || '').trim().toLowerCase());
+  return {
+    username: String(u.username || '').trim(),
+    passwordHash: u.passwordHash,
+    role: isDefaultAdmin ? 'admin' : (u.role === 'admin' ? 'admin' : 'staff'),
+    status: isDefaultAdmin ? 'approved' : (u.status === 'pending' || u.status === 'rejected' ? u.status : 'approved'),
+    createdAt: u.createdAt || new Date().toISOString(),
+    approvedAt: u.approvedAt || (isDefaultAdmin ? (u.createdAt || new Date().toISOString()) : null),
+    approvedBy: u.approvedBy || (isDefaultAdmin ? 'System' : null)
+  };
+}
+
+function loadAuthStore() {
+  try {
+    if (fs.existsSync(USERS_FILE)) {
+      const raw = fs.readJsonSync(USERS_FILE);
+      const users = Array.isArray(raw?.users) ? raw.users.map(normalizeUserRecord) : [];
+      const sessions = raw?.sessions && typeof raw.sessions === 'object' ? raw.sessions : {};
+      return { users, sessions };
+    }
+  } catch (e) {
+    console.warn('[Auth] Failed reading users.json:', e.message);
+  }
+  return { users: [], sessions: {} };
+}
+
+let authStore = loadAuthStore();
+
+function saveAuthStore() {
+  try {
+    fs.ensureDirSync(path.dirname(USERS_FILE));
+    fs.writeJsonSync(USERS_FILE, authStore, { spaces: 2 });
+  } catch (e) {
+    console.error('[Auth] Failed saving users.json:', e.message);
+  }
+}
+
+// Persist normalized roles/statuses (e.g. ensuring MANWA is admin & approved) on startup
+if (authStore.users.length > 0) {
+  saveAuthStore();
+}
+
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(password, salt, 32).toString('hex');
+  return `${salt}:${hash}`;
+}
+
+function verifyPassword(password, storedHash) {
+  if (!storedHash || !storedHash.includes(':')) return false;
+  const [salt, keyHex] = storedHash.split(':');
+  const derived = crypto.scryptSync(password, salt, 32);
+  const keyBuf = Buffer.from(keyHex, 'hex');
+  if (derived.length !== keyBuf.length) return false;
+  return crypto.timingSafeEqual(derived, keyBuf);
+}
+
+function toPublicUser(u) {
+  return {
+    username: u.username,
+    role: u.role || 'staff',
+    status: u.status || 'approved',
+    createdAt: u.createdAt,
+    approvedAt: u.approvedAt || null,
+    approvedBy: u.approvedBy || null
+  };
+}
+
+function revokeUserSessions(username) {
+  const targetLower = String(username || '').toLowerCase();
+  for (const [tok, sess] of Object.entries(authStore.sessions)) {
+    if (String(sess?.username || '').toLowerCase() === targetLower) {
+      delete authStore.sessions[tok];
+    }
+  }
+}
+
+function createAuthSession(username) {
+  const token = crypto.randomBytes(24).toString('hex');
+  authStore.sessions[token] = {
+    username,
+    createdAt: new Date().toISOString()
+  };
+  const keys = Object.keys(authStore.sessions);
+  if (keys.length > 200) {
+    for (const oldKey of keys.slice(0, keys.length - 200)) {
+      delete authStore.sessions[oldKey];
+    }
+  }
+  saveAuthStore();
+  return token;
+}
+
+function getAuthTokenFromReq(req) {
+  const authHeader = String(req.headers.authorization || '');
+  if (authHeader.startsWith('Bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  return '';
+}
+
+function getAuthenticatedUser(req) {
+  const token = getAuthTokenFromReq(req);
+  const session = token ? authStore.sessions[token] : null;
+  if (!session) return null;
+  const user = authStore.users.find(u => u.username.toLowerCase() === String(session.username || '').toLowerCase());
+  if (!user || user.status !== 'approved') return null;
+  return user;
+}
+
+function requireAdmin(req, res) {
+  const user = getAuthenticatedUser(req);
+  if (!user) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return null;
+  }
+  if (user.role !== 'admin') {
+    res.status(403).json({ error: 'Administrator access required.' });
+    return null;
+  }
+  return user;
+}
+
+app.post('/api/auth/register', (req, res) => {
+  try {
+    const rawUsername = String(req.body?.username || '').trim();
+    const password = String(req.body?.password || '');
+
+    if (rawUsername.length < 2 || rawUsername.length > 32) {
+      return res.status(400).json({ error: 'Username must be between 2 and 32 characters.' });
+    }
+    if (password.length < 4) {
+      return res.status(400).json({ error: 'Password must be at least 4 characters.' });
+    }
+
+    const exists = authStore.users.some(u => u.username.toLowerCase() === rawUsername.toLowerCase());
+    if (exists) {
+      return res.status(409).json({ error: `Username "${rawUsername}" is already taken. Please sign in or choose another.` });
+    }
+
+    const isDefaultAdmin = DEFAULT_ADMIN_USERNAMES.has(rawUsername.toLowerCase());
+    const nowIso = new Date().toISOString();
+    const user = {
+      username: rawUsername,
+      passwordHash: hashPassword(password),
+      role: isDefaultAdmin ? 'admin' : 'staff',
+      status: 'approved',
+      createdAt: nowIso,
+      approvedAt: nowIso,
+      approvedBy: 'Self-Registered'
+    };
+    authStore.users.push(user);
+    const token = createAuthSession(user.username);
+
+    return res.json({
+      success: true,
+      pendingApproval: false,
+      token,
+      user: toPublicUser(user)
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Registration failed' });
+  }
+});
+
+app.post('/api/auth/login', (req, res) => {
+  try {
+    const rawUsername = String(req.body?.username || '').trim();
+    const password = String(req.body?.password || '');
+
+    if (!rawUsername || !password) {
+      return res.status(400).json({ error: 'Username and password are required.' });
+    }
+
+    const user = authStore.users.find(u => u.username.toLowerCase() === rawUsername.toLowerCase());
+    if (!user || !verifyPassword(password, user.passwordHash)) {
+      return res.status(401).json({ error: 'Invalid username or password.' });
+    }
+
+    // Always ensure default admin (MANWA) stays admin & approved
+    if (DEFAULT_ADMIN_USERNAMES.has(user.username.toLowerCase())) {
+      user.role = 'admin';
+      user.status = 'approved';
+    }
+
+    if (user.status === 'pending') {
+      return res.status(403).json({ error: 'Your account is pending Administrator approval. Please wait for an Admin to activate your account.' });
+    }
+    if (user.status === 'rejected') {
+      return res.status(403).json({ error: 'Your account has been suspended or rejected by an Administrator.' });
+    }
+
+    const token = createAuthSession(user.username);
+    return res.json({
+      success: true,
+      token,
+      user: toPublicUser(user)
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message || 'Sign in failed' });
+  }
+});
+
+app.get('/api/auth/me', (req, res) => {
+  const user = getAuthenticatedUser(req);
+  if (!user) {
+    return res.status(401).json({ authenticated: false, error: 'Not signed in' });
+  }
+  return res.json({
+    authenticated: true,
+    user: toPublicUser(user)
+  });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  const token = getAuthTokenFromReq(req);
+  if (token && authStore.sessions[token]) {
+    delete authStore.sessions[token];
+    saveAuthStore();
+  }
+  return res.json({ success: true });
+});
+
+app.get('/api/auth/users', (req, res) => {
+  res.json({
+    users: authStore.users.map(toPublicUser)
+  });
+});
+
+// Admin User Management & Approvals Endpoints
+app.get('/api/auth/admin/users', (req, res) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const users = authStore.users.map(toPublicUser).sort((a, b) => {
+    if (a.status === 'pending' && b.status !== 'pending') return -1;
+    if (b.status === 'pending' && a.status !== 'pending') return 1;
+    return String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
+  });
+  const stats = {
+    total: users.length,
+    pending: users.filter(u => u.status === 'pending').length,
+    approvedStaff: users.filter(u => u.status === 'approved' && u.role !== 'admin').length,
+    admins: users.filter(u => u.status === 'approved' && u.role === 'admin').length
+  };
+  return res.json({ success: true, users, stats });
+});
+
+app.post('/api/auth/admin/users/:username/approve', (req, res) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const targetName = decodeURIComponent(req.params.username || '').trim();
+  const user = authStore.users.find(u => u.username.toLowerCase() === targetName.toLowerCase());
+  if (!user) return res.status(404).json({ error: 'User not found.' });
+
+  user.status = 'approved';
+  if (req.body?.role === 'admin' || req.body?.role === 'staff') {
+    user.role = DEFAULT_ADMIN_USERNAMES.has(user.username.toLowerCase()) ? 'admin' : req.body.role;
+  }
+  user.approvedAt = new Date().toISOString();
+  user.approvedBy = admin.username;
+  saveAuthStore();
+  return res.json({ success: true, user: toPublicUser(user) });
+});
+
+app.post('/api/auth/admin/users/:username/reject', (req, res) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const targetName = decodeURIComponent(req.params.username || '').trim();
+  const user = authStore.users.find(u => u.username.toLowerCase() === targetName.toLowerCase());
+  if (!user) return res.status(404).json({ error: 'User not found.' });
+  if (DEFAULT_ADMIN_USERNAMES.has(user.username.toLowerCase())) {
+    return res.status(400).json({ error: 'Primary Admin account cannot be suspended.' });
+  }
+  if (user.username.toLowerCase() === admin.username.toLowerCase()) {
+    return res.status(400).json({ error: 'You cannot suspend your own account.' });
+  }
+
+  user.status = 'rejected';
+  user.approvedAt = new Date().toISOString();
+  user.approvedBy = admin.username;
+  revokeUserSessions(user.username);
+  saveAuthStore();
+  return res.json({ success: true, user: toPublicUser(user) });
+});
+
+app.post('/api/auth/admin/users/:username/role', (req, res) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const targetName = decodeURIComponent(req.params.username || '').trim();
+  const nextRole = req.body?.role === 'admin' ? 'admin' : 'staff';
+  const user = authStore.users.find(u => u.username.toLowerCase() === targetName.toLowerCase());
+  if (!user) return res.status(404).json({ error: 'User not found.' });
+  if (DEFAULT_ADMIN_USERNAMES.has(user.username.toLowerCase()) && nextRole !== 'admin') {
+    return res.status(400).json({ error: 'Primary Admin account must remain Admin.' });
+  }
+
+  user.role = nextRole;
+  saveAuthStore();
+  return res.json({ success: true, user: toPublicUser(user) });
+});
+
+app.post('/api/auth/admin/users/:username/reset-password', (req, res) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const targetName = decodeURIComponent(req.params.username || '').trim();
+  const newPassword = String(req.body?.newPassword || '');
+  if (newPassword.length < 4) {
+    return res.status(400).json({ error: 'New password must be at least 4 characters.' });
+  }
+  const user = authStore.users.find(u => u.username.toLowerCase() === targetName.toLowerCase());
+  if (!user) return res.status(404).json({ error: 'User not found.' });
+
+  user.passwordHash = hashPassword(newPassword);
+  revokeUserSessions(user.username);
+  saveAuthStore();
+  return res.json({ success: true, message: `Password reset for ${user.username}.` });
+});
+
+app.delete('/api/auth/admin/users/:username', (req, res) => {
+  const admin = requireAdmin(req, res);
+  if (!admin) return;
+  const targetName = decodeURIComponent(req.params.username || '').trim();
+  const idx = authStore.users.findIndex(u => u.username.toLowerCase() === targetName.toLowerCase());
+  if (idx === -1) return res.status(404).json({ error: 'User not found.' });
+  const target = authStore.users[idx];
+  if (DEFAULT_ADMIN_USERNAMES.has(target.username.toLowerCase())) {
+    return res.status(400).json({ error: 'Primary Admin account cannot be deleted.' });
+  }
+  if (target.username.toLowerCase() === admin.username.toLowerCase()) {
+    return res.status(400).json({ error: 'You cannot delete your own account.' });
+  }
+
+  authStore.users.splice(idx, 1);
+  revokeUserSessions(target.username);
+  saveAuthStore();
+  return res.json({ success: true });
+});
+
 app.get('/api/health', (req, res) => {
   res.json({
     status: 'ok',
@@ -7557,6 +7903,9 @@ app.post('/api/capture/save-shot', async (req, res) => {
     metadata.lotNumber = resolvedLot;
     metadata.boxNumber = resolvedBox;
     metadata.updatedAt = new Date().toISOString();
+    if (operatorName && String(operatorName).trim()) {
+      metadata.operator = String(operatorName).trim();
+    }
     if (bookDetails) {
       metadata.bookDetails = { ...(metadata.bookDetails || {}), ...bookDetails };
     }

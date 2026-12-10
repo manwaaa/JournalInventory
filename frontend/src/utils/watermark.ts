@@ -3,6 +3,7 @@
  */
 export interface WatermarkOptions {
   isbn: string;
+  username?: string;
   stationName?: string;
   shotLabel?: string;
   timestamp?: string;
@@ -17,6 +18,7 @@ export function drawAuditWatermark(
 
   const {
     isbn,
+    username = '',
     stationName = 'Station-01',
     shotLabel = '',
     timestamp = new Date().toLocaleString()
@@ -28,7 +30,8 @@ export function drawAuditWatermark(
   const baseFontSize = Math.max(14, Math.round(canvas.width / 110));
   ctx.font = `600 ${baseFontSize}px 'JetBrains Mono', monospace, sans-serif`;
 
-  const text = `PROOFAUDIT │ ${isbn} │ ${shotLabel ? shotLabel + ' │ ' : ''}${timestamp} │ ${stationName}`;
+  const cleanUser = username && username.trim() ? username.trim() : '';
+  const text = `PROOFAUDIT │ ${isbn} │ ${shotLabel ? shotLabel + ' │ ' : ''}${timestamp} │ ${stationName}${cleanUser ? ' │ ' + cleanUser : ''}`;
   const textMetrics = ctx.measureText(text);
   const textWidth = textMetrics.width;
   const paddingX = baseFontSize * 0.9;

@@ -1,9 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { 
   Camera, 
-  FolderOpen, 
   Settings, 
-  Smartphone, 
   FileSpreadsheet, 
   Search, 
   Table,
@@ -14,7 +12,11 @@ import {
   Moon,
   Network,
   RefreshCw,
-  Cloud
+  Cloud,
+  User,
+  Users,
+  LogOut,
+  ChevronDown
 } from 'lucide-react';
 import { PeerNodeInfo, PeerSyncMode, StationRole, SystemStatus, ViewMode } from '../types';
 
@@ -34,6 +36,10 @@ interface NavbarProps {
   onOpenSettings: () => void;
   onOpenStorageFolder: () => void;
   onOpenMobilePairing: () => void;
+  currentUser?: { username: string; role?: 'admin' | 'staff' } | null;
+  pendingApprovalCount?: number;
+  onOpenUserManagement?: () => void;
+  onLogout?: () => void;
 }
 
 interface PeerSyncState {
@@ -65,11 +71,33 @@ export const Navbar: React.FC<NavbarProps> = ({
   onToggleDarkMode,
   onOpenManifestModal,
   onOpenSettings,
-  onOpenStorageFolder,
-  onOpenMobilePairing,
+  currentUser,
+  pendingApprovalCount = 0,
+  onOpenUserManagement,
+  onLogout,
 }) => {
   const [peerState, setPeerState] = useState<PeerSyncState | null>(null);
   const [peerModalOpen, setPeerModalOpen] = useState(false);
+  const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const userMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!userMenuOpen) return;
+    const handleOutsideClick = (e: MouseEvent) => {
+      if (userMenuRef.current && !userMenuRef.current.contains(e.target as Node)) {
+        setUserMenuOpen(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setUserMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [userMenuOpen]);
   const [customPeerIp, setCustomPeerIp] = useState('');
   const [isSyncing, setIsSyncing] = useState(false);
   const [isScanning, setIsScanning] = useState(false);
@@ -269,18 +297,6 @@ export const Navbar: React.FC<NavbarProps> = ({
                 <span>Full (1-7)</span>
               </button>
 
-              <button
-                onClick={() => setStationRole('box_spine')}
-                className={`flex items-center space-x-1 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] font-bold transition-all duration-300 transform active:scale-95 cursor-pointer ${
-                  stationRole === 'box_spine'
-                    ? 'bg-gradient-to-r from-violet-600 to-violet-700 text-white shadow-md shadow-violet-500/25 scale-[1.02]'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-violet-700 dark:hover:text-white hover:bg-white/60 dark:hover:bg-slate-700/60'
-                }`}
-                title="Box + Spine: Captures only Shot 1 (Box A), Shot 2 (Box B), and Shot 4 (Spine)"
-              >
-                <Package className={`w-3.5 h-3.5 ${stationRole === 'box_spine' ? 'text-white animate-pulse' : 'text-violet-600 dark:text-violet-400'}`} />
-                <span>Box+Spine (1,2,4)</span>
-              </button>
             </div>
           )}
         </div>
@@ -328,18 +344,6 @@ export const Navbar: React.FC<NavbarProps> = ({
                 <span>Full (1-7)</span>
               </button>
 
-              <button
-                onClick={() => setStationRole('box_spine')}
-                className={`flex items-center space-x-1 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] font-bold transition-all duration-300 transform active:scale-95 cursor-pointer ${
-                  stationRole === 'box_spine'
-                    ? 'bg-gradient-to-r from-violet-600 to-violet-700 text-white shadow-md shadow-violet-500/25 scale-[1.02]'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-violet-700 dark:hover:text-white hover:bg-white/60 dark:hover:bg-slate-700/60'
-                }`}
-                title="Box + Spine: Captures only Shot 1 (Box A), Shot 2 (Box B), and Shot 4 (Spine)"
-              >
-                <Package className={`w-3.5 h-3.5 ${stationRole === 'box_spine' ? 'text-white animate-pulse' : 'text-violet-600 dark:text-violet-400'}`} />
-                <span>Box+Spine (1,2,4)</span>
-              </button>
             </div>
           </div>
         )}
@@ -685,32 +689,86 @@ export const Navbar: React.FC<NavbarProps> = ({
             </button>
           )}
 
-          {/* Mobile Camera Pairing QR Button */}
-          <button
-            onClick={onOpenMobilePairing}
-            title="Connect Phone Camera (Wireless)"
-            className="p-2 text-slate-600 dark:text-slate-300 hover:text-brand-700 dark:hover:text-white rounded-xl hover:bg-blue-50 dark:hover:bg-slate-800 border border-transparent hover:border-blue-100 dark:hover:border-slate-700 transition-all cursor-pointer"
-          >
-            <Smartphone className="w-4 h-4" />
-          </button>
+          {/* Signed-In Operator Dropdown (Settings & Log Out) */}
+          {currentUser && (
+            <div ref={userMenuRef} className="relative pl-2 ml-1 border-l border-slate-200 dark:border-slate-700">
+              <button
+                type="button"
+                onClick={() => setUserMenuOpen(prev => !prev)}
+                className="relative flex items-center space-x-1.5 px-3 py-1.5 rounded-full bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/60 dark:hover:bg-indigo-900/70 border border-indigo-200 dark:border-indigo-800 text-indigo-800 dark:text-indigo-200 text-xs font-bold transition-all cursor-pointer"
+                title={`Signed in as ${currentUser.username}${currentUser.role === 'admin' ? ' (Admin)' : ''}`}
+              >
+                <User className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                <span className="max-w-[120px] truncate">{currentUser.username}</span>
+                {currentUser.role === 'admin' && pendingApprovalCount > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full bg-amber-500 text-white text-[10px] font-black leading-tight">
+                    {pendingApprovalCount}
+                  </span>
+                )}
+                <ChevronDown className={`w-3.5 h-3.5 text-indigo-500 transition-transform duration-150 ${userMenuOpen ? 'rotate-180' : ''}`} />
+              </button>
 
-          {/* Open Storage Folder */}
-          <button
-            onClick={onOpenStorageFolder}
-            title="Open C:\Journal_Proofs in Windows Explorer"
-            className="p-2 text-slate-600 dark:text-slate-300 hover:text-brand-700 dark:hover:text-white rounded-xl hover:bg-blue-50 dark:hover:bg-slate-800 border border-transparent hover:border-blue-100 dark:hover:border-slate-700 transition-all cursor-pointer"
-          >
-            <FolderOpen className="w-4 h-4 text-amber-500" />
-          </button>
-
-          {/* Settings */}
-          <button
-            onClick={onOpenSettings}
-            title="System Settings"
-            className="p-2 text-slate-600 dark:text-slate-300 hover:text-brand-700 dark:hover:text-white rounded-xl hover:bg-blue-50 dark:hover:bg-slate-800 border border-transparent hover:border-blue-100 dark:hover:border-slate-700 transition-all cursor-pointer"
-          >
-            <Settings className="w-4 h-4" />
-          </button>
+              {userMenuOpen && (
+                <div className="absolute right-0 top-full mt-2 w-56 bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 py-1.5 z-50 text-xs">
+                  <div className="px-3.5 py-2 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Operator</div>
+                      <div className="font-extrabold text-slate-800 dark:text-white truncate">{currentUser.username}</div>
+                    </div>
+                    {currentUser.role === 'admin' && (
+                      <span className="px-2 py-0.5 rounded-full text-[9px] font-extrabold uppercase bg-blue-50 text-blue-700 border border-blue-200 shrink-0">
+                        ADMIN
+                      </span>
+                    )}
+                  </div>
+                  {currentUser.role === 'admin' && onOpenUserManagement && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUserMenuOpen(false);
+                        onOpenUserManagement();
+                      }}
+                      className="w-full px-3.5 py-2.5 text-left font-bold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 flex items-center justify-between transition-colors cursor-pointer"
+                    >
+                      <span className="flex items-center space-x-2.5">
+                        <Users className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                        <span>User Approvals</span>
+                      </span>
+                      {pendingApprovalCount > 0 && (
+                        <span className="px-1.5 py-0.5 rounded-full bg-amber-500 text-white text-[10px] font-black">
+                          {pendingApprovalCount}
+                        </span>
+                      )}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUserMenuOpen(false);
+                      onOpenSettings();
+                    }}
+                    className="w-full px-3.5 py-2.5 text-left font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center space-x-2.5 transition-colors cursor-pointer"
+                  >
+                    <Settings className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+                    <span>Settings</span>
+                  </button>
+                  {onLogout && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUserMenuOpen(false);
+                        onLogout();
+                      }}
+                      className="w-full px-3.5 py-2.5 text-left font-bold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 flex items-center space-x-2.5 transition-colors cursor-pointer"
+                    >
+                      <LogOut className="w-4 h-4" />
+                      <span>Log Out</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
         </div>
 

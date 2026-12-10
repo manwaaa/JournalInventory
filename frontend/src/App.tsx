@@ -33,6 +33,8 @@ import {
   VerifyJournalModalData,
   VerifyJournalHoldResult
 } from './components/VerifyJournalDetailsModal';
+import { AuthScreen, AuthUser } from './components/AuthScreen';
+import { UserManagementModal } from './components/UserManagementModal';
 
 import { useCamera } from './hooks/useCamera';
 import { useBarcodeScanner } from './hooks/useBarcodeScanner';
@@ -73,6 +75,85 @@ type UndoHistoryAction = {
 };
 
 export function App() {
+  // Simple Operator Authentication state (persisted via localStorage + verified against backend)
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(() => {
+    try {
+      const token = localStorage.getItem('journal_auth_token');
+      const saved = localStorage.getItem('journal_auth_user');
+      if (token && saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed?.username) return parsed;
+      }
+    } catch (e) {}
+    return null;
+  });
+
+  useEffect(() => {
+    const token = localStorage.getItem('journal_auth_token');
+    if (!token) return;
+    fetch('/api/auth/me', {
+      headers: { Authorization: `Bearer ${token}` }
+    })
+      .then(async (res) => {
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.user?.username) {
+            setCurrentUser(data.user);
+            localStorage.setItem('journal_auth_user', JSON.stringify(data.user));
+          }
+        } else if (res.status === 401) {
+          localStorage.removeItem('journal_auth_token');
+          localStorage.removeItem('journal_auth_user');
+          setCurrentUser(null);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleAuthenticated = (user: AuthUser, token: string) => {
+    localStorage.setItem('journal_auth_token', token);
+    localStorage.setItem('journal_auth_user', JSON.stringify(user));
+    setCurrentUser(user);
+  };
+
+  const handleLogout = async () => {
+    const token = localStorage.getItem('journal_auth_token');
+    if (token) {
+      fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` }
+      }).catch(() => {});
+    }
+    localStorage.removeItem('journal_auth_token');
+    localStorage.removeItem('journal_auth_user');
+    setCurrentUser(null);
+  };
+
+  const [userManagementOpen, setUserManagementOpen] = useState(false);
+  const [pendingApprovalCount, setPendingApprovalCount] = useState(0);
+
+  useEffect(() => {
+    if (currentUser?.role !== 'admin') {
+      setPendingApprovalCount(0);
+      return;
+    }
+    const fetchPendingCount = () => {
+      const token = localStorage.getItem('journal_auth_token');
+      if (!token) return;
+      fetch('/api/auth/admin/users', { headers: { Authorization: `Bearer ${token}` } })
+        .then(r => r.ok ? r.json() : null)
+        .then(data => {
+          if (data?.stats && typeof data.stats.pending === 'number') {
+            setPendingApprovalCount(data.stats.pending);
+          }
+        })
+        .catch(() => {});
+    };
+    fetchPendingCount();
+    const timer = setInterval(fetchPendingCount, 15000);
+    return () => clearInterval(timer);
+  }, [currentUser]);
+
   const [viewMode, setViewMode] = useState<ViewMode>('CAPTURE');
   const [verifyDetailsModal, setVerifyDetailsModal] = useState<VerifyJournalModalData | null>(null);
   const [isSavingVerifyModal, setIsSavingVerifyModal] = useState<boolean>(false);
@@ -1163,7 +1244,7 @@ export function App() {
     onScan: (scannedCode) => {
       handleProcessIsbn(scannedCode);
     },
-    enabled: !settingsModalOpen && !mobilePairingOpen && !manifestModalOpen && !duplicateModal && !verifyDetailsModal
+    enabled: Boolean(currentUser) && !settingsModalOpen && !mobilePairingOpen && !manifestModalOpen && !duplicateModal && !verifyDetailsModal && !userManagementOpen
   });
 
   // Save shot payload helper (1 to 7)
@@ -1183,6 +1264,7 @@ export function App() {
           isbn: activeIsbn,
           shotNumber,
           imageBase64: base64Data,
+          operatorName: currentUser?.username || 'Inventory Operator',
           bookDetails,
           blurScore,
           lotNumber,
@@ -1353,6 +1435,7 @@ export function App() {
 
     const watermarkConfig = systemConfig?.watermarkEnabled !== false ? {
       isbn: activeIsbn,
+      username: currentUser?.username || '',
       stationName: systemConfig?.watermarkStation || 'Station-01',
       shotLabel: `Shot ${shotNumber}: ${shotDef.label} (${shotDef.scope === 'box_level' ? 'Box Level' : 'Book Level'})`,
       timestamp: new Date().toLocaleString()
@@ -1836,6 +1919,10 @@ export function App() {
     if (shots[s]) totalCapturedShots++;
   }
 
+  if (!currentUser) {
+    return <AuthScreen onAuthenticated={handleAuthenticated} />;
+  }
+
   return (
     <div className={`ambient-bg flex flex-col font-sans transition-colors duration-300 ${
       viewMode === 'S3_EXPLORER' ? 'h-screen overflow-hidden' : 'min-h-screen'
@@ -1856,6 +1943,10 @@ export function App() {
         onOpenSettings={() => setSettingsModalOpen(true)}
         onOpenMobilePairing={() => setMobilePairingOpen(true)}
         onOpenStorageFolder={() => handleOpenExplorer()}
+        currentUser={currentUser}
+        pendingApprovalCount={pendingApprovalCount}
+        onOpenUserManagement={() => setUserManagementOpen(true)}
+        onLogout={handleLogout}
       />
 
       {/* Main Container */}
@@ -2783,6 +2874,16 @@ export function App() {
         onClose={() => setMobilePairingOpen(false)}
         systemStatus={systemStatus}
       />
+
+      {/* Admin User Management & Approvals Modal */}
+      {currentUser?.role === 'admin' && (
+        <UserManagementModal
+          isOpen={userManagementOpen}
+          onClose={() => setUserManagementOpen(false)}
+          currentUsername={currentUser.username}
+          onPendingCountChange={setPendingApprovalCount}
+        />
+      )}
 
     </div>
   );
