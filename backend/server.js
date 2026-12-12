@@ -5261,7 +5261,11 @@ async function generateJaguarQcExport({ targetLot = 'Lot-159J', scope = 'capture
   const isMustang = client.toLowerCase() === 'mustang' || targetLot.toLowerCase().includes('journalverificationimages') || targetLot.toLowerCase().includes('mustang');
   const bucket = isMustang ? 'innoscanmussgp1-s3' : 'innoscanjagjx1-s3';
   const cleanTargetLot = targetLot || (isMustang ? 'JournalVerificationImages' : 'Lot-159J');
-  const basePrefix = isMustang ? 'innoscanmussgp1/JournalVerificationImages/' : `Phase-09/${cleanTargetLot}/`;
+  const basePrefix = isMustang
+    ? (cleanTargetLot && cleanTargetLot !== 'JournalVerificationImages'
+        ? `innoscanmussgp1/JournalVerificationImages/${cleanTargetLot}/`
+        : 'innoscanmussgp1/JournalVerificationImages/')
+    : `Phase-09/${cleanTargetLot}/`;
 
   let s3Map = new Map();
   try {
@@ -5292,7 +5296,17 @@ async function generateJaguarQcExport({ targetLot = 'Lot-159J', scope = 'capture
   try {
     const allItems = manifestData.items || [];
     if (isMustang) {
-      manifestItems = allItems.filter(it => (it.client || '').toLowerCase() === 'mustang' || (it.reason || '').toLowerCase().includes('mustang') || (it.notes || '').toLowerCase().includes('mustang'));
+      const normMustangLot = (s) => String(s || '').trim().replace(/\s+/g, ' ').replace(/^lot\s+(\d+)/i, 'Lot-$1').replace(/^lot-/i, 'Lot-').replace(/[\/\\]+/g, '-').toLowerCase();
+      const targetNorm = normMustangLot(cleanTargetLot);
+      manifestItems = allItems.filter(it => {
+        const isMus = (it.client || '').toLowerCase() === 'mustang' || (it.reason || '').toLowerCase().includes('mustang') || (it.notes || '').toLowerCase().includes('mustang');
+        if (!isMus) return false;
+        if (cleanTargetLot && cleanTargetLot !== 'JournalVerificationImages') {
+          if (targetNorm === 'unassigned-lot') return !it.lotNumber;
+          return normMustangLot(it.lotNumber) === targetNorm;
+        }
+        return true;
+      });
     } else {
       manifestItems = allItems.filter(it => isMatchingLotNumber(it.lotNumber || '', cleanTargetLot));
     }

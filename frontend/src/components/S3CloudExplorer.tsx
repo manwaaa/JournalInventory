@@ -366,7 +366,9 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
       const a = document.createElement('a');
       a.href = downloadUrl;
       const dateTag = dateParam ? `_${dateParam}` : '';
-      const prefixTag = activeBucket.includes('mussgp') ? 'Mustang_JournalVerificationImages' : (selectedLot || 'Lot-159J');
+      const prefixTag = activeBucket.includes('mussgp')
+        ? `Mustang_${selectedLot || 'JournalVerificationImages'}`
+        : (selectedLot || 'Lot-159J');
       a.download = `${prefixTag}_Captured_Journals_QC_Verification${dateTag}.${format}`;
       document.body.appendChild(a);
       a.click();
@@ -452,8 +454,8 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
                   onClick={() => handleExport('xlsx', 'entire_lot')}
                   className="w-full text-left px-3.5 py-2.5 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 text-slate-700 dark:text-slate-200 flex flex-col cursor-pointer transition-colors"
                 >
-                  <span className="font-bold text-emerald-800 dark:text-emerald-400">Export All Captured to Excel (.xlsx)</span>
-                  <span className="text-[10px] text-slate-500 dark:text-slate-400">All {stats.totalJournals || '4,723'} journals with 7-shot QC verification</span>
+                  <span className="font-bold text-emerald-800 dark:text-emerald-400">Export {selectedLot} to Excel (.xlsx)</span>
+                  <span className="text-[10px] text-slate-500 dark:text-slate-400">Only {stats.totalJournals.toLocaleString()} journals in {selectedLot} with 7-shot QC verification</span>
                 </button>
 
                 {selectedDate !== 'all' && (
@@ -472,8 +474,8 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
                   onClick={() => handleExport('csv', 'entire_lot')}
                   className="w-full text-left px-3.5 py-2 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 flex flex-col cursor-pointer transition-colors"
                 >
-                  <span className="font-bold text-slate-800 dark:text-white">Export All Captured to CSV (.csv)</span>
-                  <span className="text-[10px] text-slate-500 dark:text-slate-400">Raw 25-column format matching client delivery</span>
+                  <span className="font-bold text-slate-800 dark:text-white">Export {selectedLot} to CSV (.csv)</span>
+                  <span className="text-[10px] text-slate-500 dark:text-slate-400">Raw 25-column format for {selectedLot} matching client delivery</span>
                 </button>
               </div>
             )}
