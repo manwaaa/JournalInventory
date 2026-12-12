@@ -237,6 +237,10 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
         const data = await res.json();
         setBuckets(data.buckets?.length ? data.buckets : ['innoscanjagjx1-s3', 'innoscanmussgp1-s3']);
         if (data.availableLots) setAvailableLots(data.availableLots);
+        if (data.lot && data.lot !== selectedLot && Array.isArray(data.availableLots) && data.availableLots.includes(data.lot)) {
+          setSelectedLot(data.lot);
+          setIsTreeExpanded(prev => ({ ...prev, [data.lot]: true }));
+        }
         setDates(data.dates || []);
         if (data.stats) setStats(data.stats);
       }
@@ -387,11 +391,11 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
           </div>
           <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
           <span className="font-bold text-slate-800 dark:text-white bg-slate-100 dark:bg-slate-800 px-2 py-0.5 rounded">
-            {activeBucket.includes('mussgp') ? 'innoscanmussgp1/' : 'Phase-09/'}
+            {activeBucket.includes('mussgp') ? 'innoscanmussgp1/JournalVerificationImages/' : 'Phase-09/'}
           </span>
           <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
           <span className="font-bold text-purple-900 dark:text-purple-300 bg-purple-50 dark:bg-purple-950/60 px-2 py-0.5 rounded">
-            {activeBucket.includes('mussgp') ? 'JournalVerificationImages/' : `${selectedLot || 'Lot-159J'}/`}
+            {`${selectedLot || (activeBucket.includes('mussgp') ? 'Lot-160' : 'Lot-159J')}/`}
           </span>
           {selectedDate !== 'all' && (
             <>
@@ -536,71 +540,92 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
                             <span>innoscanmussgp1/</span>
                           </div>
 
-                          {/* Subfolder JournalVerificationImages/ */}
+                          {/* Subfolder JournalVerificationImages/ -> Lots -> Dates */}
                           {isTreeExpanded['innoscanmussgp1'] && (
                             <div className="pl-4 space-y-0.5 border-l-2 border-slate-100 dark:border-slate-800 ml-2">
                               <div className="space-y-0.5">
                                 <div
-                                  onClick={() => {
-                                    setSelectedLot('JournalVerificationImages');
-                                    toggleTreeNode('JournalVerificationImages');
-                                  }}
-                                  className={`flex items-center justify-between px-2 py-1 rounded cursor-pointer transition-colors ${
-                                    selectedLot === 'JournalVerificationImages'
-                                      ? 'bg-purple-50 dark:bg-purple-950/60 text-purple-900 dark:text-purple-300 font-bold'
-                                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-                                  }`}
+                                  onClick={() => toggleTreeNode('JournalVerificationImages')}
+                                  className="flex items-center space-x-1 px-2 py-1 rounded text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer font-bold"
                                 >
-                                  <div className="flex items-center space-x-1 truncate">
-                                    <Folder className={`w-3.5 h-3.5 ${selectedLot === 'JournalVerificationImages' ? 'text-purple-600' : 'text-amber-500'}`} />
-                                    <span>JournalVerificationImages/</span>
-                                  </div>
-                                  <span className="text-[10px] text-slate-400 font-sans">
-                                    {stats.totalJournals || 10527}
-                                  </span>
+                                  {isTreeExpanded['JournalVerificationImages'] ? <FolderOpen className="w-3.5 h-3.5 text-amber-500" /> : <Folder className="w-3.5 h-3.5 text-amber-500" />}
+                                  <span>JournalVerificationImages/</span>
                                 </div>
 
-                                {/* Dates under JournalVerificationImages */}
-                                {selectedLot === 'JournalVerificationImages' && isTreeExpanded['JournalVerificationImages'] && (
-                                  <div className="pl-4 space-y-0.5 border-l-2 border-purple-100 dark:border-purple-900 ml-2">
-                                    {/* All Dates Node */}
-                                    <div
-                                      onClick={() => setSelectedDate('all')}
-                                      className={`flex items-center justify-between px-2 py-1 rounded cursor-pointer ${
-                                        selectedDate === 'all'
-                                          ? 'bg-brand-600 text-white font-bold'
-                                          : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-                                      }`}
-                                    >
-                                      <div className="flex items-center space-x-1.5">
-                                        <FolderOpen className="w-3 h-3 text-amber-400" />
-                                        <span>All Dates</span>
-                                      </div>
-                                      <span className={`text-[10px] px-1 rounded ${selectedDate === 'all' ? 'bg-brand-700 text-white' : 'text-slate-400'}`}>
-                                        {stats.totalJournals}
-                                      </span>
-                                    </div>
-
-                                    {/* Individual Dates */}
-                                    {dates.map((d) => {
-                                      const isDateSelected = selectedDate === d.date;
+                                {/* Lots under JournalVerificationImages */}
+                                {isTreeExpanded['JournalVerificationImages'] && (
+                                  <div className="pl-4 space-y-0.5 border-l-2 border-slate-100 dark:border-slate-800 ml-2">
+                                    {availableLots.map((lot) => {
+                                      const isLotSelected = lot === selectedLot;
                                       return (
-                                        <div
-                                          key={d.date}
-                                          onClick={() => setSelectedDate(d.date)}
-                                          className={`flex items-center justify-between px-2 py-1 rounded cursor-pointer ${
-                                            isDateSelected
-                                              ? 'bg-indigo-600 text-white font-bold'
-                                              : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-                                          }`}
-                                        >
-                                          <div className="flex items-center space-x-1.5 truncate">
-                                            <Calendar className="w-3 h-3 text-indigo-400" />
-                                            <span>{d.date}/</span>
+                                        <div key={lot} className="space-y-0.5">
+                                          <div
+                                            onClick={() => {
+                                              setSelectedLot(lot);
+                                              setSelectedDate('all');
+                                              setIsTreeExpanded(prev => ({ ...prev, [lot]: !prev[lot] || !isLotSelected }));
+                                            }}
+                                            className={`flex items-center justify-between px-2 py-1 rounded cursor-pointer transition-colors ${
+                                              isLotSelected
+                                                ? 'bg-purple-50 dark:bg-purple-950/60 text-purple-900 dark:text-purple-300 font-bold'
+                                                : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                                            }`}
+                                          >
+                                            <div className="flex items-center space-x-1 truncate">
+                                              <Folder className={`w-3.5 h-3.5 ${isLotSelected ? 'text-purple-600' : 'text-amber-500'}`} />
+                                              <span>{lot}/</span>
+                                            </div>
+                                            <span className="text-[10px] text-slate-400 font-sans">
+                                              {isLotSelected ? stats.totalJournals : ''}
+                                            </span>
                                           </div>
-                                          <span className={`text-[10px] px-1 rounded ${isDateSelected ? 'bg-indigo-700 text-white' : 'text-slate-400'}`}>
-                                            {d.journalCount}
-                                          </span>
+
+                                          {/* Dates under Selected Mustang Lot */}
+                                          {isLotSelected && isTreeExpanded[lot] && (
+                                            <div className="pl-4 space-y-0.5 border-l-2 border-purple-100 dark:border-purple-900 ml-2">
+                                              {/* All Dates Node */}
+                                              <div
+                                                onClick={() => setSelectedDate('all')}
+                                                className={`flex items-center justify-between px-2 py-1 rounded cursor-pointer ${
+                                                  selectedDate === 'all'
+                                                    ? 'bg-brand-600 text-white font-bold'
+                                                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                                                }`}
+                                              >
+                                                <div className="flex items-center space-x-1.5">
+                                                  <FolderOpen className="w-3 h-3 text-amber-400" />
+                                                  <span>All Dates</span>
+                                                </div>
+                                                <span className={`text-[10px] px-1 rounded ${selectedDate === 'all' ? 'bg-brand-700 text-white' : 'text-slate-400'}`}>
+                                                  {stats.totalJournals}
+                                                </span>
+                                              </div>
+
+                                              {/* Individual Dates */}
+                                              {dates.map((d) => {
+                                                const isDateSelected = selectedDate === d.date;
+                                                return (
+                                                  <div
+                                                    key={d.date}
+                                                    onClick={() => setSelectedDate(d.date)}
+                                                    className={`flex items-center justify-between px-2 py-1 rounded cursor-pointer ${
+                                                      isDateSelected
+                                                        ? 'bg-indigo-600 text-white font-bold'
+                                                        : 'text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                                                    }`}
+                                                  >
+                                                    <div className="flex items-center space-x-1.5 truncate">
+                                                      <Calendar className="w-3 h-3 text-indigo-400" />
+                                                      <span>{d.date}/</span>
+                                                    </div>
+                                                    <span className={`text-[10px] px-1 rounded ${isDateSelected ? 'bg-indigo-700 text-white' : 'text-slate-400'}`}>
+                                                      {d.journalCount}
+                                                    </span>
+                                                  </div>
+                                                );
+                                              })}
+                                            </div>
+                                          )}
                                         </div>
                                       );
                                     })}

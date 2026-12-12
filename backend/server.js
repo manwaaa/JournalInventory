@@ -3877,6 +3877,17 @@ async function uploadIsbnToS3(cleanIsbn, customConfig = {}) {
     } else if (itemClient === 'Jaguar' && resolvedLot && !isUnassignedLot(resolvedLot) && /j/i.test(resolvedLot)) {
       // Prevent cross-lot leakage (e.g. Lot-159J books uploading into hardcoded Phase-09/Lot-160J/ prefix)
       s3FolderPrefix = s3FolderPrefix.replace(/(Phase-\d+\/)Lot-[^/]+\//i, `$1${resolvedLot.trim()}/`);
+    } else if (itemClient === 'Mustang') {
+      // Organize Mustang uploads into innoscanmussgp1/JournalVerificationImages/<Lot>/<YYYY-MM-DD>/<ISBN>/
+      let lotFolder = 'Unassigned-Lot';
+      if (resolvedLot && !isUnassignedLot(resolvedLot)) {
+        lotFolder = String(resolvedLot).trim().replace(/\s+/g, ' ').replace(/^lot\s+(\d+)/i, 'Lot-$1').replace(/^lot-/i, 'Lot-').replace(/[\/\\]+/g, '-');
+      }
+      if (/JournalVerificationImages\/$/i.test(s3FolderPrefix)) {
+        s3FolderPrefix = `${s3FolderPrefix}${lotFolder}/`;
+      } else if (/JournalVerificationImages\/[^/]+\/$/i.test(s3FolderPrefix) && !/\/\d{4}-\d{2}-\d{2}\/$/.test(s3FolderPrefix)) {
+        s3FolderPrefix = s3FolderPrefix.replace(/(JournalVerificationImages\/)[^/]+\/$/i, `$1${lotFolder}/`);
+      }
     }
     if (/\{project\}/i.test(s3FolderPrefix) && manifestMatch?.project) {
       s3FolderPrefix = s3FolderPrefix.replace(/\{project\}/gi, manifestMatch.project);
@@ -5052,6 +5063,11 @@ async function loadS3ExplorerData({ targetBucket = 'innoscanjagjx1-s3', basePref
                 date = parts[2];
                 isbn = parts[3];
                 filename = parts.slice(4).join('/');
+              } else if (parts.length >= 6 && parts[0] === 'innoscanmussgp1' && parts[1] === 'JournalVerificationImages' && /^\d{4}-\d{2}-\d{2}$/.test(parts[3])) {
+                // Mustang Lot structure: innoscanmussgp1/JournalVerificationImages/<Lot>/<YYYY-MM-DD>/<ISBN>/<filename>
+                date = parts[3];
+                isbn = parts[4];
+                filename = parts.slice(5).join('/');
               } else if (parts.length >= 5 && parts[0] === 'innoscanmussgp1' && parts[1] === 'JournalVerificationImages' && /^\d{4}-\d{2}-\d{2}$/.test(parts[2])) {
                 date = parts[2];
                 isbn = parts[3];
@@ -5843,10 +5859,34 @@ app.get('/api/s3/explorer/tree', async (req, res) => {
     const eff = getEffectiveS3Config({}, client);
     const s3 = getS3Client(eff);
 
-    // Dynamically query actual folders from S3 under Phase-09/
+    // Dynamically query actual lot folders from S3 (Phase-09/ for Jaguar, JournalVerificationImages/ for Mustang)
     let availableLots = [];
     if (isMustang) {
-      availableLots = ['JournalVerificationImages'];
+      if (eff.isConfigured && s3) {
+        try {
+          const lotRes = await s3.send(new ListObjectsV2Command({
+            Bucket: bucket,
+            Prefix: 'innoscanmussgp1/JournalVerificationImages/',
+            Delimiter: '/'
+          }));
+          if (lotRes.CommonPrefixes && lotRes.CommonPrefixes.length > 0) {
+            availableLots = lotRes.CommonPrefixes
+              .map(cp => cp.Prefix.replace(/^innoscanmussgp1\/JournalVerificationImages\//, '').replace(/\/$/, '').trim())
+              .filter(name => name && !/^\d{4}-\d{2}-\d{2}$/.test(name));
+          }
+        } catch (err) {
+          console.warn('[S3 Explorer Tree] Error discovering Mustang lots from S3:', err.message);
+        }
+      }
+      if (availableLots.length === 0) {
+        availableLots = ['JournalVerificationImages'];
+      } else {
+        availableLots.sort((a, b) => {
+          if (a === 'Unassigned-Lot') return 1;
+          if (b === 'Unassigned-Lot') return -1;
+          return b.localeCompare(a, undefined, { numeric: true });
+        });
+      }
     } else {
       if (eff.isConfigured && s3) {
         try {
@@ -5870,10 +5910,15 @@ app.get('/api/s3/explorer/tree', async (req, res) => {
       availableLots.sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
     }
 
-    const defaultLot = isMustang ? 'JournalVerificationImages' : (availableLots[0] || 'Lot-159J');
-    const lotNumber = req.query.lotNumber !== undefined && req.query.lotNumber !== '' ? req.query.lotNumber : defaultLot;
+    const defaultLot = availableLots[0] || (isMustang ? 'JournalVerificationImages' : 'Lot-159J');
+    const requestedLot = req.query.lotNumber !== undefined && req.query.lotNumber !== '' ? String(req.query.lotNumber) : '';
+    const lotNumber = (requestedLot && (!isMustang || requestedLot !== 'JournalVerificationImages' || availableLots.includes('JournalVerificationImages')))
+      ? requestedLot
+      : defaultLot;
     const prefix = isMustang
-      ? 'innoscanmussgp1/JournalVerificationImages/'
+      ? (lotNumber && lotNumber !== 'JournalVerificationImages'
+          ? `innoscanmussgp1/JournalVerificationImages/${lotNumber}/`
+          : 'innoscanmussgp1/JournalVerificationImages/')
       : (lotNumber ? `Phase-09/${lotNumber}/` : 'Phase-09/Lot-159J/');
 
     const data = await loadS3ExplorerData({ targetBucket: bucket, basePrefix: prefix, forceRefresh: false, client });
@@ -5881,8 +5926,8 @@ app.get('/api/s3/explorer/tree', async (req, res) => {
     res.json({
       activeBucket: data.bucket,
       activePrefix: data.prefix,
-      phase: isMustang ? 'innoscanmussgp1' : 'Phase-09',
-      lot: isMustang ? 'JournalVerificationImages' : lotNumber,
+      phase: isMustang ? 'innoscanmussgp1/JournalVerificationImages' : 'Phase-09',
+      lot: lotNumber,
       availableLots,
       buckets: KNOWN_S3_BUCKETS,
       dates: data.dates,
@@ -5909,7 +5954,9 @@ app.get('/api/s3/explorer/items', async (req, res) => {
 
     const client = isMustang ? 'Mustang' : 'Jaguar';
     const prefix = isMustang
-      ? 'innoscanmussgp1/JournalVerificationImages/'
+      ? (lotNumber && lotNumber !== 'JournalVerificationImages'
+          ? `innoscanmussgp1/JournalVerificationImages/${lotNumber}/`
+          : 'innoscanmussgp1/JournalVerificationImages/')
       : (lotNumber ? `Phase-09/${lotNumber}/` : 'Phase-09/Lot-159J/');
     const data = await loadS3ExplorerData({ targetBucket: bucket, basePrefix: prefix, forceRefresh: false, client });
 
@@ -6029,7 +6076,9 @@ app.post('/api/s3/explorer/refresh', async (req, res) => {
     const client = isMustang ? 'Mustang' : 'Jaguar';
     const lotNumber = req.body?.lotNumber || (isMustang ? 'JournalVerificationImages' : 'Lot-159J');
     const prefix = isMustang
-      ? 'innoscanmussgp1/JournalVerificationImages/'
+      ? (lotNumber && lotNumber !== 'JournalVerificationImages'
+          ? `innoscanmussgp1/JournalVerificationImages/${lotNumber}/`
+          : 'innoscanmussgp1/JournalVerificationImages/')
       : `Phase-09/${lotNumber}/`;
 
     const data = await loadS3ExplorerData({ targetBucket: bucket, basePrefix: prefix, forceRefresh: true, client });
@@ -6062,7 +6111,9 @@ app.get('/api/s3/explorer/item-live', async (req, res) => {
       const isbn = String(req.query.isbn || '').trim();
       if (!isbn) return res.status(400).json({ error: 'Missing s3Path or isbn' });
       folderPrefix = isMustang
-        ? (date && date !== 'All' ? `innoscanmussgp1/JournalVerificationImages/${date}/${isbn}` : `innoscanmussgp1/JournalVerificationImages/${isbn}`)
+        ? (lotNumber && lotNumber !== 'JournalVerificationImages'
+            ? (date && date !== 'All' ? `innoscanmussgp1/JournalVerificationImages/${lotNumber}/${date}/${isbn}` : `innoscanmussgp1/JournalVerificationImages/${lotNumber}/${isbn}`)
+            : (date && date !== 'All' ? `innoscanmussgp1/JournalVerificationImages/${date}/${isbn}` : `innoscanmussgp1/JournalVerificationImages/${isbn}`))
         : `Phase-09/${lotNumber}/${date}/${isbn}`;
     }
     folderPrefix = folderPrefix.replace(/^\/+/, '').replace(/\/+$/, '') + '/';
