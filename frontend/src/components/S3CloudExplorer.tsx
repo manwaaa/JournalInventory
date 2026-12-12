@@ -65,7 +65,7 @@ interface S3JournalItem {
   fileCount: number;
   s3Path: string;
   captureDate: string;
-  files: Array<{ filename: string; size: number; key: string }>;
+  files: Array<{ filename: string; size: number; key: string; etag?: string; lastModified?: string }>;
   inspection?: {
     id: number;
     finalDisposition: string;
@@ -132,6 +132,8 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
 
   // Inspector Modal
   const [inspectModalItem, setInspectModalItem] = useState<S3JournalItem | null>(null);
+  const [syncingLiveItem, setSyncingLiveItem] = useState(false);
+  const [refreshNonce, setRefreshNonce] = useState<number>(() => Date.now());
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [zoomLevel, setZoomLevel] = useState(1);
   const [rotation, setRotation] = useState(0);
@@ -227,6 +229,7 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ bucket: activeBucket, lotNumber: selectedLot })
         });
+        setRefreshNonce(Date.now());
       }
 
       const res = await fetch(`/api/s3/explorer/tree?bucket=${encodeURIComponent(activeBucket)}&lotNumber=${encodeURIComponent(selectedLot)}`);
@@ -237,11 +240,52 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
         setDates(data.dates || []);
         if (data.stats) setStats(data.stats);
       }
+      if (forceRefresh) {
+        await fetchItems();
+      }
     } catch (err) {
       console.error('[S3 Explorer] Tree fetch error:', err);
     } finally {
       setLoadingTree(false);
     }
+  };
+
+  // Live single-journal sync directly from AWS S3 (reflects S3 Browser retakes immediately)
+  const syncLiveJournalItem = async (item: S3JournalItem) => {
+    setSyncingLiveItem(true);
+    try {
+      const url = `/api/s3/explorer/item-live?bucket=${encodeURIComponent(activeBucket)}&s3Path=${encodeURIComponent(item.s3Path)}&isbn=${encodeURIComponent(item.isbn)}&lotNumber=${encodeURIComponent(selectedLot)}&date=${encodeURIComponent(item.captureDate || '')}`;
+      const res = await fetch(url, { cache: 'no-store' });
+      if (res.ok) {
+        const live = await res.json();
+        const updated: S3JournalItem = {
+          ...item,
+          parts: live.parts ?? item.parts,
+          shots: live.shots ?? item.shots,
+          allImagesComplete: live.allImagesComplete ?? item.allImagesComplete,
+          allPartsComplete: live.allPartsComplete ?? item.allPartsComplete,
+          fileCount: live.fileCount ?? item.fileCount,
+          files: live.files ?? item.files
+        };
+        setInspectModalItem(prev => (prev && prev.isbn === item.isbn ? updated : prev));
+        setItems(prev => prev.map(row => (row.isbn === item.isbn ? updated : row)));
+        setRefreshNonce(Date.now());
+      }
+    } catch (err) {
+      console.error('[S3 Explorer] Live item sync error:', err);
+    } finally {
+      setSyncingLiveItem(false);
+    }
+  };
+
+  const openInspectModal = (item: S3JournalItem) => {
+    setInspectModalItem(item);
+    void syncLiveJournalItem(item);
+  };
+
+  const buildProxyUrl = (f: { key: string; etag?: string; lastModified?: string }) => {
+    const ver = f.etag || f.lastModified || String(refreshNonce);
+    return `/api/s3/image-proxy?bucket=${encodeURIComponent(activeBucket)}&key=${encodeURIComponent(f.key)}&v=${encodeURIComponent(ver)}`;
   };
 
   // 2. Fetch Items
@@ -949,9 +993,9 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
                         {/* Inspect Button */}
                         <td className="py-2.5 px-3 text-center">
                           <button
-                            onClick={() => setInspectModalItem(it)}
+                            onClick={() => openInspectModal(it)}
                             className="p-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 dark:bg-slate-800 dark:hover:bg-slate-700 text-brand-700 dark:text-blue-400 transition-colors cursor-pointer"
-                            title="Inspect S3 Images in High Resolution"
+                            title="Inspect S3 Images in High Resolution (Live Synced with S3 Browser)"
                           >
                             <Eye className="w-4 h-4" />
                           </button>
@@ -1020,13 +1064,24 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
                   {inspectModalItem.journalName} • Box {inspectModalItem.boxNo} • Date: {inspectModalItem.captureDate}
                 </p>
               </div>
-              <button
-                onClick={() => setInspectModalItem(null)}
-                className="p-2 text-slate-400 hover:text-slate-600 dark:hover:text-white rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                title="Close (Esc)"
-              >
-                <X className="w-5 h-5" />
-              </button>
+              <div className="flex items-center space-x-2">
+                <button
+                  onClick={() => syncLiveJournalItem(inspectModalItem)}
+                  disabled={syncingLiveItem}
+                  className="flex items-center space-x-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-blue-50 hover:bg-blue-100 dark:bg-slate-800 dark:hover:bg-slate-700 text-brand-700 dark:text-blue-300 border border-blue-200 dark:border-slate-700 transition-colors cursor-pointer disabled:opacity-60"
+                  title="Reload latest retaken photos directly from AWS S3"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${syncingLiveItem ? 'animate-spin' : ''}`} />
+                  <span>{syncingLiveItem ? 'Syncing S3...' : 'Sync Live S3'}</span>
+                </button>
+                <button
+                  onClick={() => setInspectModalItem(null)}
+                  className="p-2 text-slate-400 hover:text-slate-600 dark:hover:text-white rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  title="Close (Esc)"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
 
             {/* Modal Body: Shot Thumbnails Grid */}
@@ -1040,11 +1095,11 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
               ) : (
                 <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
                   {imageFiles.map((f, i) => {
-                    const proxyUrl = `/api/s3/image-proxy?bucket=${encodeURIComponent(activeBucket)}&key=${encodeURIComponent(f.key)}`;
+                    const proxyUrl = buildProxyUrl(f);
                     const shotName = getShotFriendlyName(f.filename, i);
                     return (
                       <div 
-                        key={f.key}
+                        key={`${f.key}_${f.etag || f.lastModified || refreshNonce}`}
                         onClick={() => {
                           setLightboxIndex(i);
                           setZoomLevel(1);
@@ -1101,7 +1156,7 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
       {/* Full-Screen High-Resolution Photo Lightbox Inspector */}
       {lightboxIndex !== null && imageFiles[lightboxIndex] && (() => {
         const activeFile = imageFiles[lightboxIndex];
-        const activeProxyUrl = `/api/s3/image-proxy?bucket=${encodeURIComponent(activeBucket)}&key=${encodeURIComponent(activeFile.key)}`;
+        const activeProxyUrl = buildProxyUrl(activeFile);
         const shotName = getShotFriendlyName(activeFile.filename, lightboxIndex);
 
         const handlePrev = (e: React.MouseEvent) => {
@@ -1290,7 +1345,7 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
             <div className="w-full max-w-4xl flex items-center justify-center space-x-2 py-2 overflow-x-auto z-20" onClick={e => e.stopPropagation()}>
               {imageFiles.map((f, idx) => {
                 const isActive = idx === lightboxIndex;
-                const thumbProxy = `/api/s3/image-proxy?bucket=${encodeURIComponent(activeBucket)}&key=${encodeURIComponent(f.key)}`;
+                const thumbProxy = buildProxyUrl(f);
                 const sName = getShotFriendlyName(f.filename, idx);
                 return (
                   <button

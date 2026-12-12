@@ -4825,6 +4825,12 @@ function getCanonicalJournalFiles(files = [], partsCount = 1) {
     const sharedBoxMap = new Map();
     const unranked = [];
 
+    const isNewerFile = (cand, cur) => {
+      const tA = cand && typeof cand === 'object' && cand.lastModified ? Date.parse(cand.lastModified) : 0;
+      const tB = cur && typeof cur === 'object' && cur.lastModified ? Date.parse(cur.lastModified) : 0;
+      return tA > tB;
+    };
+
     for (const f of sorted) {
       const fn = typeof f === 'string' ? f : f.filename || f.key || '';
       if (fn.startsWith('.') || fn.includes('.bak') || fn.endsWith('.json')) continue;
@@ -4834,15 +4840,15 @@ function getCanonicalJournalFiles(files = [], partsCount = 1) {
       if (rank >= 1 && rank <= 7) {
         if (part !== null) {
           const key = `${part}_${rank}`;
-          if (!partShotsMap.has(key)) {
+          if (!partShotsMap.has(key) || isNewerFile(f, partShotsMap.get(key))) {
             partShotsMap.set(key, f);
           }
         } else {
           if (rank === 6 || rank === 7) {
-            if (!sharedBoxMap.has(rank)) sharedBoxMap.set(rank, f);
+            if (!sharedBoxMap.has(rank) || isNewerFile(f, sharedBoxMap.get(rank))) sharedBoxMap.set(rank, f);
           } else {
             const key = `1_${rank}`;
-            if (!partShotsMap.has(key)) partShotsMap.set(key, f);
+            if (!partShotsMap.has(key) || isNewerFile(f, partShotsMap.get(key))) partShotsMap.set(key, f);
           }
         }
       } else {
@@ -4873,12 +4879,18 @@ function getCanonicalJournalFiles(files = [], partsCount = 1) {
     const shotMap = new Map();
     const unranked = [];
 
+    const isNewerFile = (cand, cur) => {
+      const tA = cand && typeof cand === 'object' && cand.lastModified ? Date.parse(cand.lastModified) : 0;
+      const tB = cur && typeof cur === 'object' && cur.lastModified ? Date.parse(cur.lastModified) : 0;
+      return tA > tB;
+    };
+
     for (const f of sorted) {
       const fn = typeof f === 'string' ? f : f.filename || f.key || '';
       if (fn.startsWith('.') || fn.includes('.bak') || fn.endsWith('.json')) continue;
       const rank = getRank(fn);
       if (rank >= 1 && rank <= 7) {
-        if (!shotMap.has(rank)) shotMap.set(rank, f);
+        if (!shotMap.has(rank) || isNewerFile(f, shotMap.get(rank))) shotMap.set(rank, f);
       } else {
         unranked.push(f);
       }
@@ -5040,6 +5052,10 @@ async function loadS3ExplorerData({ targetBucket = 'innoscanjagjx1-s3', basePref
                 date = parts[2];
                 isbn = parts[3];
                 filename = parts.slice(4).join('/');
+              } else if (parts.length >= 5 && parts[0] === 'innoscanmussgp1' && parts[1] === 'JournalVerificationImages' && /^\d{4}-\d{2}-\d{2}$/.test(parts[2])) {
+                date = parts[2];
+                isbn = parts[3];
+                filename = parts.slice(4).join('/');
               } else if (parts.length >= 4 && parts[0] === 'innoscanmussgp1' && parts[1] === 'JournalVerificationImages') {
                 isbn = parts[2];
                 filename = parts.slice(3).join('/');
@@ -5075,7 +5091,9 @@ async function loadS3ExplorerData({ targetBucket = 'innoscanjagjx1-s3', basePref
               isbns.get(isbn).files.push({
                 filename,
                 size: obj.Size || 0,
-                key: obj.Key
+                key: obj.Key,
+                etag: (obj.ETag || '').replace(/"/g, ''),
+                lastModified: obj.LastModified ? (typeof obj.LastModified.toISOString === 'function' ? obj.LastModified.toISOString() : String(obj.LastModified)) : ''
               });
             }
           }
@@ -6008,12 +6026,13 @@ app.post('/api/s3/explorer/refresh', async (req, res) => {
   try {
     const bucket = req.body?.bucket || 'innoscanjagjx1-s3';
     const isMustang = bucket.includes('mussgp') || bucket.includes('mustang');
+    const client = isMustang ? 'Mustang' : 'Jaguar';
     const lotNumber = req.body?.lotNumber || (isMustang ? 'JournalVerificationImages' : 'Lot-159J');
     const prefix = isMustang
       ? 'innoscanmussgp1/JournalVerificationImages/'
       : `Phase-09/${lotNumber}/`;
 
-    const data = await loadS3ExplorerData({ targetBucket: bucket, basePrefix: prefix, forceRefresh: true });
+    const data = await loadS3ExplorerData({ targetBucket: bucket, basePrefix: prefix, forceRefresh: true, client });
     res.json({ success: true, stats: data.stats, totalDates: data.dates.length });
   } catch (err) {
     console.error('[S3 Explorer Refresh Error]', err);
@@ -6021,7 +6040,100 @@ app.post('/api/s3/explorer/refresh', async (req, res) => {
   }
 });
 
-// 4. Image Proxy & Direct Streamer (High-Speed Streaming + Local Disk Cache Fallback)
+// 3b. Live Single-Journal S3 Sync (100% real-time sync with S3 Browser retakes without full-lot rescan)
+app.get('/api/s3/explorer/item-live', async (req, res) => {
+  try {
+    const bucket = req.query.bucket || 'innoscanjagjx1-s3';
+    const isMustang = bucket.includes('mussgp') || bucket.includes('mustang');
+    const client = isMustang ? 'Mustang' : 'Jaguar';
+    const eff = getEffectiveS3Config({}, client);
+    const s3 = getS3Client(eff);
+    if (!s3 || !eff.isConfigured) {
+      return res.status(503).json({ error: 'S3 credentials not configured for client: ' + client });
+    }
+
+    let folderPrefix = String(req.query.s3Path || '').trim();
+    if (folderPrefix.startsWith(`${bucket}/`)) {
+      folderPrefix = folderPrefix.slice(bucket.length + 1);
+    }
+    if (!folderPrefix) {
+      const lotNumber = String(req.query.lotNumber || (isMustang ? 'JournalVerificationImages' : 'Lot-159J')).trim();
+      const date = String(req.query.date || '').trim();
+      const isbn = String(req.query.isbn || '').trim();
+      if (!isbn) return res.status(400).json({ error: 'Missing s3Path or isbn' });
+      folderPrefix = isMustang
+        ? (date && date !== 'All' ? `innoscanmussgp1/JournalVerificationImages/${date}/${isbn}` : `innoscanmussgp1/JournalVerificationImages/${isbn}`)
+        : `Phase-09/${lotNumber}/${date}/${isbn}`;
+    }
+    folderPrefix = folderPrefix.replace(/^\/+/, '').replace(/\/+$/, '') + '/';
+
+    const liveFiles = [];
+    let continuationToken = null;
+    do {
+      const listRes = await s3.send(new ListObjectsV2Command({
+        Bucket: bucket,
+        Prefix: folderPrefix,
+        ContinuationToken: continuationToken
+      }));
+      for (const obj of (listRes.Contents || [])) {
+        if (!obj.Key || obj.Key.endsWith('/')) continue;
+        const filename = obj.Key.slice(folderPrefix.length);
+        if (!filename || filename.includes('/') || filename.startsWith('.') || filename.includes('.bak') || filename.endsWith('.json')) continue;
+        liveFiles.push({
+          filename,
+          size: obj.Size || 0,
+          key: obj.Key,
+          etag: (obj.ETag || '').replace(/"/g, ''),
+          lastModified: obj.LastModified ? new Date(obj.LastModified).toISOString() : ''
+        });
+      }
+      continuationToken = listRes.IsTruncated ? listRes.NextContinuationToken : null;
+    } while (continuationToken);
+
+    const partsCount = detectPartsCount(liveFiles);
+    const canonicalFiles = getCanonicalJournalFiles(liveFiles, partsCount);
+    const shots = verifyJournalShots(liveFiles, partsCount);
+    const isbn = String(req.query.isbn || folderPrefix.split('/').filter(Boolean).pop() || '').trim();
+
+    // Update in-memory S3 Explorer cache immediately so table view stays 100% synced
+    for (const [, cache] of s3ExplorerCaches.entries()) {
+      if (cache && cache.bucket === bucket && cache.isbns && cache.isbns.has(isbn)) {
+        const entry = cache.isbns.get(isbn);
+        entry.files = liveFiles;
+        entry.partsCount = partsCount;
+        entry.canonicalFiles = canonicalFiles;
+        entry.shots = shots;
+      }
+    }
+
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    return res.json({
+      success: true,
+      isbn,
+      s3Path: `${bucket}/${folderPrefix.replace(/\/$/, '')}`,
+      parts: partsCount,
+      shots: {
+        frontCover: Boolean(shots.frontCover),
+        backCover: Boolean(shots.backCover),
+        titlePage: Boolean(shots.titlePage),
+        spine: Boolean(shots.spine),
+        editionNotice: Boolean(shots.editionNotice),
+        boxA: Boolean(shots.boxA),
+        boxB: Boolean(shots.boxB)
+      },
+      allImagesComplete: Boolean(shots.allComplete),
+      allPartsComplete: Boolean(shots.allPartsComplete),
+      fileCount: canonicalFiles.length,
+      files: canonicalFiles,
+      syncedAt: new Date().toISOString()
+    });
+  } catch (err) {
+    console.error('[S3 Explorer Live Item Sync Error]', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 4. Image Proxy & Direct Streamer (100% S3-Authoritative with ETag-Versioned Cache for Instant Retake Sync)
 app.get('/api/s3/image-proxy', async (req, res) => {
   try {
     let key = req.query.key;
@@ -6032,35 +6144,26 @@ app.get('/api/s3/image-proxy', async (req, res) => {
     const isMustang = bucket.includes('mussgp') || bucket.includes('mustang');
     const client = req.query.client || (isMustang ? 'Mustang' : 'Jaguar');
     const filename = path.basename(key);
+    const versionTag = String(req.query.v || req.query.etag || '').replace(/[^a-zA-Z0-9._-]/g, '');
+    const forceLive = req.query.live === '1' || req.query.live === 'true';
 
-    // 1. Check local disk storage first (0ms instantaneous delivery)
-    const keyParts = key.split('/');
-    const identifier = keyParts.length >= 2 ? keyParts[keyParts.length - 2] : '';
-    if (identifier) {
-      const candidateLocalDirs = [
-        config.storagePath,
-        ...(config.clientProfiles ? Object.values(config.clientProfiles).map(p => p.storagePath) : [])
-      ].filter(Boolean);
+    // Always disable stale browser caching so S3 Browser retakes appear immediately
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
 
-      for (const baseDir of candidateLocalDirs) {
-        const localCandidate = path.join(baseDir, identifier, filename);
-        if (isValidImageFile(localCandidate)) {
-          res.setHeader('Cache-Control', 'public, max-age=604800');
-          return res.sendFile(localCandidate);
-        }
-      }
-    }
-
-    // 2. Check local disk cache directory
+    // 1. ETag-versioned disk cache (only hits if S3's exact ETag matches — automatically misses on any S3 Browser retake!)
     const cacheDir = path.join(__dirname, 'data', 's3_image_cache');
-    const safeCacheKey = `${bucket}_${key}`.replace(/[^a-zA-Z0-9._-]/g, '_');
-    const cachedFilePath = path.join(cacheDir, safeCacheKey);
-    if (fs.existsSync(cachedFilePath) && isValidImageFile(cachedFilePath)) {
-      res.setHeader('Cache-Control', 'public, max-age=604800');
-      return res.sendFile(cachedFilePath);
+    const safeBaseKey = `${bucket}_${key}`.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const versionedCachePath = versionTag
+      ? path.join(cacheDir, `${safeBaseKey}__${versionTag}`)
+      : null;
+
+    if (!forceLive && versionedCachePath && fs.existsSync(versionedCachePath) && isValidImageFile(versionedCachePath)) {
+      return res.sendFile(versionedCachePath);
     }
 
-    // 3. Optional redirect mode if explicitly requested (?redirect=true)
+    // 2. Optional redirect mode if explicitly requested (?redirect=true)
     if (req.query.redirect === 'true') {
       const eff = getEffectiveS3Config({}, client);
       const s3 = getS3Client(eff);
@@ -6073,7 +6176,7 @@ app.get('/api/s3/image-proxy', async (req, res) => {
       }
     }
 
-    // 4. Stream directly from AWS S3 (High-resolution, ultra-fast, no CORS/browser network restrictions)
+    // 3. Stream directly from AWS S3 (100% live source of truth — reflects S3 Browser retakes immediately)
     const eff = getEffectiveS3Config({}, client);
     const s3 = getS3Client(eff);
     if (!s3 || !eff.isConfigured) {
@@ -6091,15 +6194,21 @@ app.get('/api/s3/image-proxy', async (req, res) => {
 
     const bytes = await s3Obj.Body.transformToByteArray();
     const buffer = Buffer.from(bytes);
+    const liveEtag = (s3Obj.ETag || '').replace(/[^a-zA-Z0-9._-]/g, '');
 
-    // Asynchronously save to local disk cache so subsequent views are 0ms instant
-    fs.ensureDir(cacheDir).then(() => {
-      fs.writeFile(cachedFilePath, buffer).catch(() => {});
-    }).catch(() => {});
+    // Save to ETag-versioned cache asynchronously so repeated views of the SAME unchanged ETag are instant
+    const targetCachePath = liveEtag
+      ? path.join(cacheDir, `${safeBaseKey}__${liveEtag}`)
+      : versionedCachePath;
+    if (targetCachePath) {
+      fs.ensureDir(cacheDir).then(() => {
+        fs.writeFile(targetCachePath, buffer).catch(() => {});
+      }).catch(() => {});
+    }
 
     const contentType = s3Obj.ContentType || (filename.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg');
     res.setHeader('Content-Type', contentType);
-    res.setHeader('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800');
+    if (liveEtag) res.setHeader('ETag', `"${liveEtag}"`);
     res.setHeader('Content-Length', buffer.length);
     return res.send(buffer);
   } catch (err) {
