@@ -5962,6 +5962,9 @@ app.get('/api/s3/explorer/items', async (req, res) => {
     const lotNumber = req.query.lotNumber !== undefined && req.query.lotNumber !== '' ? req.query.lotNumber : defaultLot;
     const targetDate = req.query.date || 'all';
     const search = (req.query.search || '').toLowerCase().trim();
+    const searchTokens = search.split(/[\s,;]+/).filter(Boolean);
+    const multiIsbnSearch = searchTokens.length > 1 && searchTokens.every(token => /^[0-9x-]{8,}$/.test(token));
+    const normalizedSearchTokens = searchTokens.map(token => token.replace(/-/g, ''));
     const filter = req.query.filter || 'all'; // 'all', 'complete', 'incomplete', 'multipart'
     const page = parseInt(req.query.page, 10) || 1;
     const limit = parseInt(req.query.limit, 10) || 50;
@@ -6018,7 +6021,10 @@ app.get('/api/s3/explorer/items', async (req, res) => {
       const publisher = m.publisher || '';
 
       if (search) {
-        const matchIsbn = isbn.toLowerCase().includes(search);
+        const normalizedIsbn = isbn.toLowerCase().replace(/-/g, '');
+        const matchIsbn = multiIsbnSearch
+          ? normalizedSearchTokens.includes(normalizedIsbn)
+          : normalizedIsbn.includes(search.replace(/-/g, ''));
         const matchTitle = title.toLowerCase().includes(search);
         const matchBox = boxNo.toLowerCase().includes(search);
         const matchPub = publisher.toLowerCase().includes(search);
@@ -6079,6 +6085,79 @@ app.get('/api/s3/explorer/items', async (req, res) => {
   } catch (err) {
     console.error('[S3 Explorer Items Error]', err);
     res.status(500).json({ error: err.message });
+  }
+});
+
+// Download a ZIP containing the selected ISBN pictures from S3 Explorer.
+app.post('/api/s3/explorer/download-multiple', async (req, res) => {
+  try {
+    const bucket = req.body?.bucket || 'innoscanjagjx1-s3';
+    const lotNumber = req.body?.lotNumber || (bucket.includes('mussgp') ? 'JournalVerificationImages' : 'Lot-159J');
+    const targetDate = req.body?.date || 'all';
+    const requestedIsbns = Array.isArray(req.body?.isbns) ? req.body.isbns : [];
+    const cleanIsbns = [...new Set(
+      requestedIsbns
+        .filter(isbn => typeof isbn === 'string')
+        .map(isbn => sanitizeIsbn(isbn))
+        .filter(Boolean)
+    )];
+
+    if (cleanIsbns.length === 0) {
+      return res.status(400).json({ error: 'At least one ISBN is required' });
+    }
+
+    const isMustang = bucket.includes('mussgp') || bucket.includes('mustang');
+    const client = isMustang ? 'Mustang' : 'Jaguar';
+    const prefix = isMustang
+      ? (lotNumber && lotNumber !== 'JournalVerificationImages'
+          ? `innoscanmussgp1/JournalVerificationImages/${lotNumber}/`
+          : 'innoscanmussgp1/JournalVerificationImages/')
+      : (lotNumber ? `Phase-09/${lotNumber}/` : 'Phase-09/Lot-159J/');
+
+    const data = await loadS3ExplorerData({ targetBucket: bucket, basePrefix: prefix, forceRefresh: false, client });
+    const eff = getEffectiveS3Config({}, client);
+    const s3 = getS3Client(eff);
+    if (!s3 || !eff.isConfigured) {
+      return res.status(503).json({ error: `S3 credentials not configured for client: ${client}` });
+    }
+
+    const downloads = [];
+    for (const isbn of cleanIsbns) {
+      const s3Data = data.isbns.get(isbn);
+      if (!s3Data || (targetDate !== 'all' && s3Data.date !== targetDate)) continue;
+      const partsCount = s3Data.partsCount || detectPartsCount(s3Data.files);
+      const canonicalFiles = getCanonicalJournalFiles(s3Data.files, partsCount);
+      for (const file of canonicalFiles) {
+        if (!file?.key || !/\.(jpg|jpeg|png)$/i.test(file.filename || file.key)) continue;
+        downloads.push({ isbn, key: file.key, filename: file.filename || file.key.split('/').pop() });
+      }
+    }
+
+    if (downloads.length === 0) {
+      return res.status(404).json({ error: 'No S3 pictures found for the selected ISBNs' });
+    }
+
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="S3_Selected_${cleanIsbns.length}_ISBNs.zip"`);
+
+    const archive = archiver('zip', { zlib: { level: 9 } });
+    archive.on('error', (err) => {
+      console.error('[S3 Multi-ISBN Zip Export Error]:', err);
+      if (!res.headersSent) res.status(500).send({ error: err.message });
+    });
+    archive.pipe(res);
+
+    for (const download of downloads) {
+      const s3Obj = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: download.key }));
+      if (!s3Obj?.Body) continue;
+      const bytes = await s3Obj.Body.transformToByteArray();
+      archive.append(Buffer.from(bytes), { name: `${download.isbn}/${download.filename}` });
+    }
+
+    await archive.finalize();
+  } catch (err) {
+    console.error('Failed to export selected S3 ISBN zip:', err);
+    if (!res.headersSent) res.status(500).json({ error: err.message });
   }
 });
 
@@ -9772,6 +9851,58 @@ app.get('/api/capture/zip/:isbn', async (req, res) => {
     archive.finalize();
   } catch (err) {
     archive.finalize();
+  }
+});
+
+// Download one ZIP containing pictures from multiple selected ISBN folders.
+app.post('/api/capture/zip-multiple', async (req, res) => {
+  try {
+    const requestedIsbns = Array.isArray(req.body?.isbns) ? req.body.isbns : [];
+    const cleanIsbns = [...new Set(
+      requestedIsbns
+        .filter(isbn => typeof isbn === 'string')
+        .map(isbn => sanitizeIsbn(isbn))
+        .filter(Boolean)
+    )];
+
+    if (cleanIsbns.length === 0) {
+      return res.status(400).json({ error: 'At least one ISBN is required' });
+    }
+
+    const folders = cleanIsbns
+      .map(isbn => ({ isbn, folderPath: getFolderForIdentifier(isbn) }))
+      .filter(entry => fs.existsSync(entry.folderPath));
+
+    if (folders.length === 0) {
+      return res.status(404).json({ error: 'No folders found for the selected ISBNs' });
+    }
+
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="Verification_Selected_${folders.length}_ISBNs.zip"`);
+
+    const archive = archiver('zip', { zlib: { level: 9 } });
+    archive.on('error', (err) => {
+      console.error('[Multi-ISBN Zip Export Error]:', err);
+      if (!res.headersSent) res.status(500).send({ error: err.message });
+    });
+    archive.pipe(res);
+
+    for (const entry of folders) {
+      const allFiles = await fs.readdir(entry.folderPath).catch(() => []);
+      const imageFiles = allFiles.filter(f => {
+        if (!f.match(/\.(jpg|jpeg|png)$/i) || f.startsWith('.')) return false;
+        const lower = f.toLowerCase();
+        return !lower.startsWith('bak') && !lower.includes('.bak') && !lower.includes('bak.') && !lower.includes('_bak') && !lower.includes('backup');
+      });
+      for (const file of imageFiles) {
+        archive.file(path.join(entry.folderPath, file), { name: `${entry.isbn}/${file}` });
+      }
+    }
+
+    await archive.finalize();
+  } catch (err) {
+    console.error('Failed to export selected ISBN zip:', err);
+    if (!res.headersSent) res.status(500).json({ error: err.message });
   }
 });
 

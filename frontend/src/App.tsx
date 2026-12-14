@@ -1806,9 +1806,40 @@ export function App() {
   };
 
   // Download ZIP
-  const handleDownloadZip = (targetIsbn: string) => {
-    if (!targetIsbn) return;
-    window.location.href = `/api/capture/zip/${encodeURIComponent(targetIsbn)}`;
+  const handleDownloadZip = (targetIsbn: string | string[]) => {
+    if (!targetIsbn || (Array.isArray(targetIsbn) && targetIsbn.length === 0)) return;
+
+    if (typeof targetIsbn === 'string') {
+      window.location.href = `/api/capture/zip/${encodeURIComponent(targetIsbn)}`;
+      return;
+    }
+
+    void (async () => {
+      try {
+        const res = await fetch('/api/capture/zip-multiple', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ isbns: targetIsbn })
+        });
+
+        if (!res.ok) {
+          const data = await res.json().catch(() => null);
+          throw new Error(data?.error || data?.message || 'Failed to create multi-ISBN ZIP');
+        }
+
+        const blob = await res.blob();
+        const objectUrl = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = objectUrl;
+        link.download = `Verification_Selected_${targetIsbn.length}_ISBNs.zip`;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(objectUrl);
+      } catch (err) {
+        alert(`ZIP download failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    })();
   };
 
   // Global Keyboard shortcuts: Spacebar/Enter to trigger shutter, Ctrl+Z / Z for Undo, Esc for Cancel Retake

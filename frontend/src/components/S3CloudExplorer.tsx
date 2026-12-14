@@ -125,6 +125,8 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(50);
   const [totalPages, setTotalPages] = useState(1);
+  const [selectedIsbns, setSelectedIsbns] = useState<Set<string>>(new Set());
+  const [isDownloadingSelected, setIsDownloadingSelected] = useState(false);
 
   const [isExporting, setIsExporting] = useState(false);
   const [showExportMenu, setShowExportMenu] = useState(false);
@@ -325,6 +327,10 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
     fetchItems();
   }, [activeBucket, selectedLot, selectedDate, searchQuery, activeFilter, page, pageSize]);
 
+  useEffect(() => {
+    setSelectedIsbns(new Set());
+  }, [activeBucket, selectedLot, selectedDate]);
+
   const toggleTreeNode = (key: string) => {
     setIsTreeExpanded(prev => ({ ...prev, [key]: !prev[key] }));
   };
@@ -344,6 +350,61 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
     navigator.clipboard.writeText(text);
     setCopiedKey(id);
     setTimeout(() => setCopiedKey(null), 2000);
+  };
+
+  const toggleSelectedIsbn = (isbn: string) => {
+    setSelectedIsbns(prev => {
+      const next = new Set(prev);
+      if (next.has(isbn)) next.delete(isbn);
+      else next.add(isbn);
+      return next;
+    });
+  };
+
+  const toggleSelectAllVisible = (checked: boolean) => {
+    setSelectedIsbns(prev => {
+      const next = new Set(prev);
+      items.forEach(item => {
+        if (checked) next.add(item.isbn);
+        else next.delete(item.isbn);
+      });
+      return next;
+    });
+  };
+
+  const handleDownloadSelected = async () => {
+    if (selectedIsbns.size === 0) return;
+    setIsDownloadingSelected(true);
+    try {
+      const res = await fetch('/api/s3/explorer/download-multiple', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          bucket: activeBucket,
+          lotNumber: selectedLot,
+          date: selectedDate,
+          isbns: Array.from(selectedIsbns)
+        })
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => null);
+        throw new Error(data?.error || data?.message || 'Failed to create S3 multi-ISBN ZIP');
+      }
+
+      const blob = await res.blob();
+      const downloadUrl = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = downloadUrl;
+      a.download = `S3_Selected_${selectedIsbns.size}_ISBNs.zip`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.URL.revokeObjectURL(downloadUrl);
+    } catch (err: any) {
+      alert(`S3 ZIP download failed: ${err.message}`);
+    } finally {
+      setIsDownloadingSelected(false);
+    }
   };
 
   // 3. Export QC Reports (25 Columns)
@@ -791,7 +852,8 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search by ISBN, Box Number, or Journal Title..."
+                placeholder="Search ISBN(s), Box Number, or Journal Title..."
+                title="Enter multiple ISBNs separated by commas, semicolons, or spaces"
                 className="w-full pl-9 pr-3 py-1.5 text-xs bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none focus:ring-2 focus:ring-brand-500 text-slate-900 dark:text-white"
               />
               {searchQuery && (
@@ -803,6 +865,18 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
                 </button>
               )}
             </div>
+
+            {selectedIsbns.size > 0 && (
+              <button
+                onClick={() => void handleDownloadSelected()}
+                disabled={isDownloadingSelected}
+                className="flex items-center space-x-1.5 px-3 py-1.5 text-xs font-bold rounded-xl text-white bg-brand-600 hover:bg-brand-700 disabled:opacity-60 transition-all cursor-pointer"
+                title={`Download ZIP for ${selectedIsbns.size} selected ISBN${selectedIsbns.size === 1 ? '' : 's'}`}
+              >
+                <Download className={`w-3.5 h-3.5 ${isDownloadingSelected ? 'animate-pulse' : ''}`} />
+                <span>{isDownloadingSelected ? 'Creating ZIP...' : `Download Selected (${selectedIsbns.size})`}</span>
+              </button>
+            )}
 
             {/* Filter Tabs */}
             <div className="flex items-center space-x-1 bg-slate-100 dark:bg-slate-800 p-1 rounded-xl text-xs font-bold">
@@ -868,6 +942,15 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
               <table className="w-full text-left text-xs whitespace-nowrap">
                 <thead className="bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-400 font-bold sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 shadow-xs">
                   <tr>
+                    <th className="py-2.5 px-3 w-10">
+                      <input
+                        type="checkbox"
+                        checked={items.length > 0 && items.every(item => selectedIsbns.has(item.isbn))}
+                        onChange={(e) => toggleSelectAllVisible(e.target.checked)}
+                        className="w-3.5 h-3.5 rounded border-slate-300 text-brand-600 focus:ring-brand-500 cursor-pointer"
+                        aria-label="Select all visible S3 journals"
+                      />
+                    </th>
                     <th className="py-2.5 px-3">#</th>
                     <th className="py-2.5 px-3">Folder / ISBN</th>
                     <th className="py-2.5 px-3">Box No.</th>
@@ -894,7 +977,19 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
                   {items.map((it, idx) => {
                     const rowNum = (page - 1) * pageSize + idx + 1;
                     return (
-                      <tr key={it.isbn} className="hover:bg-blue-50/40 dark:hover:bg-slate-800/40 transition-colors">
+                      <tr
+                        key={it.isbn}
+                        className={`${selectedIsbns.has(it.isbn) ? 'bg-blue-50/70 dark:bg-blue-950/40' : 'hover:bg-blue-50/40 dark:hover:bg-slate-800/40'} transition-colors`}
+                      >
+                        <td className="py-2.5 px-3">
+                          <input
+                            type="checkbox"
+                            checked={selectedIsbns.has(it.isbn)}
+                            onChange={() => toggleSelectedIsbn(it.isbn)}
+                            className="w-3.5 h-3.5 rounded border-slate-300 text-brand-600 focus:ring-brand-500 cursor-pointer"
+                            aria-label={`Select ${it.isbn}`}
+                          />
+                        </td>
                         <td className="py-2.5 px-3 text-slate-400 font-mono text-[11px]">{rowNum}</td>
                         
                         {/* Folder / ISBN */}

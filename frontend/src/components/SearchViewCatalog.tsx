@@ -84,9 +84,22 @@ export const getShotThumbUrl = (item: ProofItem | null | undefined, shotNumber: 
 interface SearchViewCatalogProps {
   onSelectIsbnForCapture: (isbn: string) => void;
   onOpenExplorer: (isbn: string) => void;
-  onDownloadZip: (isbn: string) => void;
+  onDownloadZip: (targetIsbn: string | string[]) => void;
   activeClient?: string;
 }
+
+const parseMultiIsbnQuery = (query: string): string[] => {
+  const tokens = query
+    .split(/[\s,;]+/)
+    .map(token => token.trim())
+    .filter(Boolean);
+
+  if (tokens.length < 2 || !tokens.every(token => /^[0-9xX-]{8,}$/.test(token))) {
+    return [];
+  }
+
+  return tokens.map(token => token.replace(/-/g, '').toLowerCase());
+};
 
 export const SearchViewCatalog: React.FC<SearchViewCatalogProps> = ({
   onSelectIsbnForCapture,
@@ -99,6 +112,7 @@ export const SearchViewCatalog: React.FC<SearchViewCatalogProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [lotQuery, setLotQuery] = useState('');
   const [boxQuery, setBoxQuery] = useState('');
+  const [selectedIsbns, setSelectedIsbns] = useState<Set<string>>(new Set());
   const [activeTab, setActiveTab] = useState<'all' | 'in_progress' | 'completed'>('all');
   const [expandedLots, setExpandedLots] = useState<Record<string, boolean>>({ 'Unassigned Lot': true });
   const [expandedBoxes, setExpandedBoxes] = useState<Record<string, boolean>>({});
@@ -530,10 +544,31 @@ export const SearchViewCatalog: React.FC<SearchViewCatalogProps> = ({
     setExpandedLots(prev => ({ ...prev, [lot]: !prev[lot] }));
   };
 
+  const toggleSelectedIsbn = (isbn: string) => {
+    setSelectedIsbns(prev => {
+      const next = new Set(prev);
+      if (next.has(isbn)) next.delete(isbn);
+      else next.add(isbn);
+      return next;
+    });
+  };
+
+  const toggleSelectAllVisible = (visibleItems: ProofItem[], checked: boolean) => {
+    setSelectedIsbns(prev => {
+      const next = new Set(prev);
+      visibleItems.forEach(item => {
+        if (checked) next.add(item.isbn);
+        else next.delete(item.isbn);
+      });
+      return next;
+    });
+  };
+
   const filteredItems = useMemo(() => {
     const q = searchQuery.toLowerCase().trim();
     const lq = lotQuery.toLowerCase().trim();
     const bq = boxQuery.toLowerCase().trim();
+    const multiIsbnTokens = parseMultiIsbnQuery(searchQuery);
 
     return items.filter(item => {
       const title = item.metadata?.bookDetails?.title?.toLowerCase() || '';
@@ -554,7 +589,10 @@ export const SearchViewCatalog: React.FC<SearchViewCatalogProps> = ({
 
       // General Search Filter (matches ISBN, Title, Author, or fallback lot/box)
       if (q) {
-        const matchesSearch = isbn.includes(q) || title.includes(q) || author.includes(q) || lot.includes(q) || box.includes(q);
+        const normalizedIsbn = isbn.replace(/-/g, '');
+        const matchesSearch = multiIsbnTokens.length > 1
+          ? multiIsbnTokens.includes(normalizedIsbn)
+          : isbn.includes(q) || title.includes(q) || author.includes(q) || lot.includes(q) || box.includes(q);
         if (!matchesSearch) return false;
       }
 
@@ -886,7 +924,8 @@ export const SearchViewCatalog: React.FC<SearchViewCatalogProps> = ({
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search ISBN or Title..."
+                placeholder="Search ISBN(s) or Title..."
+                title="Enter multiple ISBNs separated by commas, semicolons, or spaces"
                 className="w-full pl-8 pr-16 py-2 text-xs input-smooth rounded-xl outline-none border border-slate-200 focus:border-brand-500 bg-white"
               />
               {searchQuery && (
@@ -903,6 +942,18 @@ export const SearchViewCatalog: React.FC<SearchViewCatalogProps> = ({
                 {Object.keys(lotGroups).length} lots
               </span>
             </div>
+
+            {selectedIsbns.size > 0 && (
+              <button
+                type="button"
+                onClick={() => onDownloadZip(Array.from(selectedIsbns))}
+                className="px-3 py-2 text-xs font-bold text-white bg-brand-600 hover:bg-brand-700 border border-brand-600 rounded-xl transition-all cursor-pointer shrink-0 flex items-center space-x-1.5"
+                title={`Download ZIP for ${selectedIsbns.size} selected ISBN${selectedIsbns.size === 1 ? '' : 's'}`}
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Download Selected ({selectedIsbns.size})</span>
+              </button>
+            )}
 
             {/* Reset All Filters button */}
             {(lotQuery || boxQuery || searchQuery) && (
@@ -1062,6 +1113,15 @@ export const SearchViewCatalog: React.FC<SearchViewCatalogProps> = ({
                               <table className="w-full text-left text-xs border-collapse">
                                 <thead>
                                   <tr className="text-slate-400 font-bold uppercase tracking-wider text-[10px] border-b border-slate-100 bg-slate-50/50">
+                                    <th className="py-2.5 px-3 w-10">
+                                      <input
+                                        type="checkbox"
+                                        checked={displayedItems.length > 0 && displayedItems.every(item => selectedIsbns.has(item.isbn))}
+                                        onChange={(e) => toggleSelectAllVisible(displayedItems, e.target.checked)}
+                                        className="w-3.5 h-3.5 rounded border-slate-300 text-brand-600 focus:ring-brand-500 cursor-pointer"
+                                        aria-label="Select all visible journals"
+                                      />
+                                    </th>
                                     <th className="py-2.5 px-3">#</th>
                                     <th className="py-2.5 px-3">ISBN & TITLE</th>
                                     <th className="py-2.5 px-3">PICTURES (7 SHOTS)</th>
@@ -1076,7 +1136,20 @@ export const SearchViewCatalog: React.FC<SearchViewCatalogProps> = ({
                                     const station = item.metadata?.station || item.metadata?.operator || 'Station-01';
 
                                     return (
-                                      <tr key={item.isbn} className="hover:bg-blue-50/30 transition-colors" style={{ contentVisibility: 'auto', containIntrinsicSize: '0 54px' }}>
+                                      <tr
+                                        key={item.isbn}
+                                        className={`${selectedIsbns.has(item.isbn) ? 'bg-blue-50/70' : 'hover:bg-blue-50/30'} transition-colors`}
+                                        style={{ contentVisibility: 'auto', containIntrinsicSize: '0 54px' }}
+                                      >
+                                        <td className="py-3 px-3">
+                                          <input
+                                            type="checkbox"
+                                            checked={selectedIsbns.has(item.isbn)}
+                                            onChange={() => toggleSelectedIsbn(item.isbn)}
+                                            className="w-3.5 h-3.5 rounded border-slate-300 text-brand-600 focus:ring-brand-500 cursor-pointer"
+                                            aria-label={`Select ${item.isbn}`}
+                                          />
+                                        </td>
                                         <td className="py-3 px-3 font-mono text-slate-400 text-xs">
                                           {itemIdx + 1}
                                         </td>
