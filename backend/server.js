@@ -2665,6 +2665,23 @@ app.post('/api/manifest/import', async (req, res) => {
       return s;
     };
 
+    const cleanIssueField = (val) => {
+      const s = cleanField(val);
+      if (/^\d{5}$/.test(s)) {
+        const n = Number(s);
+        // Repair SheetJS/Excel default-year 2001 date serials (e.g. "11-12" -> 37207)
+        if (n >= 36892 && n <= 37256) {
+          const d = new Date((n - 25569) * 86400 * 1000);
+          const m = d.getUTCMonth() + 1;
+          const day = d.getUTCDate();
+          if (m >= 1 && m <= 12 && day >= 1 && day <= 31 && day > m) {
+            return `${m}-${day}`;
+          }
+        }
+      }
+      return s;
+    };
+
     // Index existing manifest items by sanitized ISBN so re-uploads/rebox CSVs NEVER wipe out
     // previously uploaded bibliographic fields (Volume, Issues, Publication Year, Publisher, Print ISSN, Parts, Order)
     const existingByIsbn = new Map();
@@ -2725,7 +2742,7 @@ app.post('/api/manifest/import', async (req, res) => {
           printIssn: cleanField(item.printIssn) || cleanField(existing?.printIssn),
           publicationYear: cleanField(item.publicationYear) || cleanField(existing?.publicationYear),
           volume: cleanField(item.volume) || cleanField(existing?.volume),
-          issues: cleanField(item.issues) || cleanField(existing?.issues),
+          issues: cleanIssueField(item.issues) || cleanIssueField(existing?.issues),
           parts: cleanField(item.parts) || cleanField(existing?.parts),
           order: cleanField(item.order) || cleanField(existing?.order),
           isProcessable: item.isProcessable !== false && String(item.isProcessable).toLowerCase() !== 'false' && String(item.isProcessable).toLowerCase() !== 'no',
@@ -3875,8 +3892,14 @@ async function uploadIsbnToS3(cleanIsbn, customConfig = {}) {
     if (/\{lot(?:number)?\}/i.test(s3FolderPrefix) && resolvedLot) {
       s3FolderPrefix = s3FolderPrefix.replace(/\{lot(?:number)?\}/gi, resolvedLot);
     } else if (itemClient === 'Jaguar' && resolvedLot && !isUnassignedLot(resolvedLot) && /j/i.test(resolvedLot)) {
-      // Prevent cross-lot leakage (e.g. Lot-159J books uploading into hardcoded Phase-09/Lot-160J/ prefix)
-      s3FolderPrefix = s3FolderPrefix.replace(/(Phase-\d+\/)Lot-[^/]+\//i, `$1${resolvedLot.trim()}/`);
+      const cleanLot = resolvedLot.trim();
+      if (/(Phase-\d+\/)Lot-[^/]+\//i.test(s3FolderPrefix)) {
+        // Prevent cross-lot leakage (e.g. Lot-159J books uploading into hardcoded Phase-09/Lot-160J/ prefix)
+        s3FolderPrefix = s3FolderPrefix.replace(/(Phase-\d+\/)Lot-[^/]+\//i, `$1${cleanLot}/`);
+      } else if (/^Phase-\d+\/$/i.test(s3FolderPrefix)) {
+        // Ensure a bare Phase-09/ prefix always places uploads inside Phase-09/<Lot>/
+        s3FolderPrefix = `${s3FolderPrefix}${cleanLot}/`;
+      }
     } else if (itemClient === 'Mustang') {
       // Organize Mustang uploads into innoscanmussgp1/JournalVerificationImages/<Lot>/<YYYY-MM-DD>/<ISBN>/
       let lotFolder = 'Unassigned-Lot';

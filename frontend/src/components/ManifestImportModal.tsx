@@ -95,6 +95,23 @@ export const ManifestImportModal: React.FC<ManifestImportModalProps> = ({
         return s;
       };
 
+      const cleanIssueCell = (val: any): string => {
+        const s = cleanCell(val);
+        if (/^\d{5}$/.test(s)) {
+          const n = Number(s);
+          // Repair SheetJS/Excel default-year 2001 date serials (e.g. "11-12" -> 37207 -> 2001-11-12)
+          if (n >= 36892 && n <= 37256) {
+            const d = new Date((n - 25569) * 86400 * 1000);
+            const m = d.getUTCMonth() + 1;
+            const day = d.getUTCDate();
+            if (m >= 1 && m <= 12 && day >= 1 && day <= 31 && day > m) {
+              return `${m}-${day}`;
+            }
+          }
+        }
+        return s;
+      };
+
       const getIdx = (patterns: string[], excludePatterns: string[] = []) => {
         const normPatterns = patterns.map(p => p.toLowerCase().replace(/[^a-z0-9]/g, ''));
         const normExcludes = excludePatterns.map(p => p.toLowerCase().replace(/[^a-z0-9]/g, ''));
@@ -155,7 +172,7 @@ export const ManifestImportModal: React.FC<ManifestImportModalProps> = ({
         const printIssn = issnIdx !== -1 ? cleanCell(row[issnIdx]) : '';
         const publicationYear = yearIdx !== -1 ? cleanCell(row[yearIdx]) : '';
         const volume = volIdx !== -1 ? cleanCell(row[volIdx]) : '';
-        const issues = issuesIdx !== -1 ? cleanCell(row[issuesIdx]) : '';
+        const issues = issuesIdx !== -1 ? cleanIssueCell(row[issuesIdx]) : '';
         const parts = partsIdx !== -1 ? cleanCell(row[partsIdx]) : '';
         const order = orderIdx !== -1 ? cleanCell(row[orderIdx]) : '';
         const sNo = sNoIdx !== -1 ? cleanCell(row[sNoIdx]) : '';
@@ -245,7 +262,7 @@ export const ManifestImportModal: React.FC<ManifestImportModalProps> = ({
   // Fallback plain CSV/TSV text parser
   const parseCsvText = (text: string): ManifestItem[] => {
     try {
-      const wb = XLSX.read(text, { type: 'string' });
+      const wb = XLSX.read(text, { type: 'string', raw: true });
       const items = parseWorkbook(wb);
       if (items.length > 0) return items;
     } catch (e) {}
@@ -409,13 +426,21 @@ export const ManifestImportModal: React.FC<ManifestImportModalProps> = ({
         items = Array.isArray(parsed) ? parsed : (parsed.items || []);
       } else {
         // Binary Excel (.xlsx, .xls, .ods) or text CSV/TSV
-        const buffer = await file.arrayBuffer();
-        try {
-          const wb = XLSX.read(buffer, { type: 'array' });
-          items = parseWorkbook(wb);
-        } catch (wbErr) {
+        // For CSV/TSV, pass raw: true so SheetJS never converts issue ranges like "11-12" into Excel date serial 37207
+        const lowerName = file.name.toLowerCase();
+        const isDelimitedText = lowerName.endsWith('.csv') || lowerName.endsWith('.tsv') || lowerName.endsWith('.txt');
+        if (isDelimitedText) {
           const text = await file.text();
           items = parseCsvText(text);
+        } else {
+          const buffer = await file.arrayBuffer();
+          try {
+            const wb = XLSX.read(buffer, { type: 'array' });
+            items = parseWorkbook(wb);
+          } catch (wbErr) {
+            const text = await file.text();
+            items = parseCsvText(text);
+          }
         }
       }
 
