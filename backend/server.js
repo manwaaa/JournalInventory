@@ -5344,7 +5344,7 @@ async function generateJaguarQcExport({ targetLot = 'Lot-159J', scope = 'capture
   manifestItems.sort((a, b) => (parseInt(a.sNo, 10) || 0) - (parseInt(b.sNo, 10) || 0));
 
   const HEADERS = [
-    'S.No.',
+    'Project',
     'Lot No.',
     'Box No.',
     'ISBN',
@@ -5357,8 +5357,8 @@ async function generateJaguarQcExport({ targetLot = 'Lot-159J', scope = 'capture
     'Volume',
     'Issues',
     'Parts',
-    'Noida Remarks Jaguar',
-    'Inventory Status PH (Dropdown)',
+    'Inventory Status  PH (Dropdown)',
+    'S3 Path Image',
     'Front Cover Image (Client)',
     'Back Cover Image (Internal)',
     'Title Page Image (Client)',
@@ -5366,26 +5366,12 @@ async function generateJaguarQcExport({ targetLot = 'Lot-159J', scope = 'capture
     'Edition Notice Image (Client)',
     'Box A Image (Internal)',
     'Box B Image (Internal)',
-    'S3 Path Image',
-    'All Images Are Complete',
-    'All Parts Are Complete',
-    'Physical Inspection Status',
-    'Checklist Score',
-    'Release Gate',
-    'PH Remarks',
-    'Inspector',
-    'Inspected At',
-    'Front Cover S3 Path',
-    'Back Cover S3 Path',
-    'Title Page S3 Path',
-    'Spine S3 Path',
-    'Edition Notice S3 Path',
-    'Box A S3 Path',
-    'Box B S3 Path',
-    'All Inspection Photo S3 Paths'
+    'QA STATUS'
   ];
 
-  function buildRow(item, sNoVal, s3Entry) {
+  const projectLabel = isMustang ? 'Mustang Journals' : 'Jaguar Journals';
+
+  function buildRow(item, _sNoVal, s3Entry) {
     const cleanIsbn = String(item.isbn || '').trim();
     const data = s3Entry || s3Map.get(cleanIsbn);
     const dbRec = item._dbInspection || inspectionByIsbn.get(cleanIsbn) || inspectionByIsbn.get(getBaseIsbn(cleanIsbn)) || null;
@@ -5409,29 +5395,12 @@ async function generateJaguarQcExport({ targetLot = 'Lot-159J', scope = 'capture
     const issueVal = issRaw ? (isNaN(issRaw) ? issRaw : Number(issRaw)) : '';
     const orderVal = item.order || (isMustang ? 'Mustang Order' : 'Jag Journals Order 2');
 
-    // Inventory Status PH: prioritize real DB physical inspection disposition when present
-    let inventoryStatus;
-    if (dbRec?.finalDisposition) {
-      inventoryStatus = dbRec.finalDisposition;
-    } else if (shots.allComplete) {
-      inventoryStatus = 'Pending Physical Inspection (Images Complete)';
-    } else if (isCaptured) {
-      inventoryStatus = 'Incomplete (Missing Shots)';
-    } else {
-      inventoryStatus = 'Physical book not received';
-    }
-
-    const inspectionStatus = dbRec ? 'Inspected' : 'Pending Inspection';
-    const checklistScore = dbRec ? `${dbRec.checklistPassCount}/${CHECKLIST_KEYS.length}` : '0/12';
-    const releaseGate = dbRec
-      ? (dbRec.releaseForScanning ? 'RELEASED FOR SCANNING' : 'HOLD - DO NOT SCAN')
-      : 'PENDING INSPECTION';
-
+    // Inventory Status PH (Dropdown): automatically set to "Done Inventory and Image Capture"
+    const inventoryStatus = 'Done Inventory and Image Capture';
     const folderS3Path = (isCaptured ? (data?.s3Path || '') : '') || dbRec?.imageVerificationPath || '';
-    const joinUris = (arr) => Array.isArray(arr) ? arr.join(' | ') : (arr || '');
 
     return [
-      sNoVal,
+      projectLabel,
       dbRec?.lotNumber || item.lotNumber || cleanTargetLot,
       boxNo,
       isbnVal,
@@ -5444,32 +5413,16 @@ async function generateJaguarQcExport({ targetLot = 'Lot-159J', scope = 'capture
       volVal,
       issueVal,
       partsVal,
-      isMustang ? 'Mustang Verification' : 'Jaguar Phase-09',
       inventoryStatus,
-      (shots.frontCover || (s3Paths.frontCover?.length > 0)) ? 'Y' : 'N',
-      (shots.backCover || (s3Paths.backCover?.length > 0)) ? 'Y' : 'N',
-      (shots.titlePage || (s3Paths.titlePage?.length > 0)) ? 'Y' : 'N',
-      (shots.spine || (s3Paths.spine?.length > 0)) ? 'Y' : 'N',
-      (shots.editionNotice || (s3Paths.editionNotice?.length > 0)) ? 'Y' : 'N',
-      (shots.boxA || (s3Paths.boxA?.length > 0)) ? 'Y' : 'N',
-      (shots.boxB || (s3Paths.boxB?.length > 0)) ? 'Y' : 'N',
       folderS3Path,
-      shots.allComplete ? 'Y' : 'N',
-      shots.allPartsComplete ? 'Y' : 'N',
-      inspectionStatus,
-      checklistScore,
-      releaseGate,
-      dbRec?.phRemarks || '',
-      dbRec?.inspectorName || '',
-      dbRec?.updatedAt || '',
-      joinUris(s3Paths.frontCover),
-      joinUris(s3Paths.backCover),
-      joinUris(s3Paths.titlePage),
-      joinUris(s3Paths.spine),
-      joinUris(s3Paths.editionNotice),
-      joinUris(s3Paths.boxA),
-      joinUris(s3Paths.boxB),
-      joinUris(s3Paths.all)
+      '', // Front Cover Image (Client)
+      '', // Back Cover Image (Internal)
+      '', // Title Page Image (Client)
+      '', // Spine Image (Client)
+      '', // Edition Notice Image (Client)
+      '', // Box A Image (Internal)
+      '', // Box B Image (Internal)
+      ''  // QA STATUS
     ];
   }
 
@@ -5573,16 +5526,17 @@ async function generateJaguarQcExport({ targetLot = 'Lot-159J', scope = 'capture
   itemsToExport.forEach((it, idx) => {
     const sNoVal = (scope === 'all' || scope === 'full') ? (parseInt(it.sNo, 10) || idx + 1) : (idx + 1);
     const row = buildRow(it, sNoVal, it._s3Data);
-    const statusVal = row[14];
-    const inspStatus = row[25];
+    const cleanIsbn = String(it.isbn || '').trim();
+    const dbRec = it._dbInspection || inspectionByIsbn.get(cleanIsbn) || inspectionByIsbn.get(getBaseIsbn(cleanIsbn)) || null;
+    const statusVal = row[13];
 
     if (dispositionCounts[statusVal] === undefined) dispositionCounts[statusVal] = 0;
     dispositionCounts[statusVal]++;
 
-    if (inspStatus === 'Inspected') inspectedCount++;
-    if (statusVal.toLowerCase() === 'ok for scanning') {
+    if (dbRec) inspectedCount++;
+    if (dbRec?.finalDisposition?.toLowerCase() === 'ok for scanning' || statusVal === 'Done Inventory and Image Capture') {
       okCount++;
-    } else if (inspStatus === 'Inspected') {
+    } else if (dbRec) {
       heldRejectedCount++;
     } else {
       missingCount++;
@@ -5594,10 +5548,10 @@ async function generateJaguarQcExport({ targetLot = 'Lot-159J', scope = 'capture
 
   const wb = XLSX.utils.book_new();
 
-  // 1. Packing_List (Arun's Pre-Processing Inventory Report + S3 Paths + DB Inspection Results)
+  // 1. Manifest (Export QC Verification Template)
   const wsPacking = XLSX.utils.aoa_to_sheet(rows);
   wsPacking['!cols'] = [
-    { wch: 8 },   // S.No.
+    { wch: 18 },  // Project
     { wch: 12 },  // Lot No.
     { wch: 12 },  // Box No.
     { wch: 16 },  // ISBN
@@ -5610,34 +5564,18 @@ async function generateJaguarQcExport({ targetLot = 'Lot-159J', scope = 'capture
     { wch: 10 },  // Volume
     { wch: 14 },  // Issues
     { wch: 8 },   // Parts
-    { wch: 24 },  // Noida Remarks Jaguar
-    { wch: 42 },  // Inventory Status PH (Dropdown)
-    { wch: 24 },  // Front Cover Image
-    { wch: 24 },  // Back Cover Image
-    { wch: 24 },  // Title Page Image
-    { wch: 20 },  // Spine Image
-    { wch: 26 },  // Edition Notice Image
-    { wch: 20 },  // Box A Image
-    { wch: 20 },  // Box B Image
+    { wch: 36 },  // Inventory Status  PH (Dropdown)
     { wch: 70 },  // S3 Path Image
-    { wch: 22 },  // All Images Are Complete
-    { wch: 22 },  // All Parts Are Complete
-    { wch: 24 },  // Physical Inspection Status
-    { wch: 15 },  // Checklist Score
-    { wch: 24 },  // Release Gate
-    { wch: 42 },  // PH Remarks
-    { wch: 20 },  // Inspector
-    { wch: 24 },  // Inspected At
-    { wch: 65 },  // Front Cover S3 Path
-    { wch: 65 },  // Back Cover S3 Path
-    { wch: 65 },  // Title Page S3 Path
-    { wch: 65 },  // Spine S3 Path
-    { wch: 65 },  // Edition Notice S3 Path
-    { wch: 65 },  // Box A S3 Path
-    { wch: 65 },  // Box B S3 Path
-    { wch: 90 }   // All Inspection Photo S3 Paths
+    { wch: 26 },  // Front Cover Image (Client)
+    { wch: 26 },  // Back Cover Image (Internal)
+    { wch: 24 },  // Title Page Image (Client)
+    { wch: 20 },  // Spine Image (Client)
+    { wch: 28 },  // Edition Notice Image (Client)
+    { wch: 22 },  // Box A Image (Internal)
+    { wch: 22 },  // Box B Image (Internal)
+    { wch: 16 }   // QA STATUS
   ];
-  XLSX.utils.book_append_sheet(wb, wsPacking, 'Packing_List');
+  XLSX.utils.book_append_sheet(wb, wsPacking, 'Manifest');
 
   // 2. Inspection_Checklist_DB (Full 12-item physical inspection checklist matrix)
   const checklistHeaders = [
