@@ -8058,6 +8058,149 @@ app.post('/api/capture/convert-to-parts', async (req, res) => {
   }
 });
 
+// Remove an excess part from a multi-part book set (e.g., user accidentally added Part 5 when ISBN only has 4 parts)
+app.post('/api/capture/remove-part', async (req, res) => {
+  try {
+    const { isbn, partNumber: rawPartNumber, totalParts: reqTotalParts } = req.body;
+    if (!isbn) return res.status(400).json({ error: 'ISBN is required' });
+    const partNumber = parseInt(String(rawPartNumber), 10);
+    if (!Number.isInteger(partNumber) || partNumber < 2) {
+      return res.status(400).json({ error: 'Only excess parts (Part 2 or higher) can be removed' });
+    }
+
+    const cleanIsbn = sanitizeIsbn(isbn);
+    const baseIsbn = getBaseIsbn(cleanIsbn);
+    const partIdentifier = `${baseIsbn}_Part${partNumber}`;
+    const baseFolder = getFolderForIdentifier(baseIsbn);
+    const partMeta = readIsbnMetadata(partIdentifier);
+    const baseMeta = readIsbnMetadata(baseIsbn);
+
+    // 1. Delete local image files belonging to this part in the base ISBN folder
+    let deletedLocalFiles = 0;
+    if (fs.existsSync(baseFolder)) {
+      const files = await fs.readdir(baseFolder);
+      for (const file of files) {
+        if (getPartNumber(file) === partNumber) {
+          await fs.remove(path.join(baseFolder, file));
+          deletedLocalFiles++;
+        }
+      }
+    }
+
+    // Also remove any legacy separated part directory (e.g. ISBN_Part5/)
+    const parentDir = path.dirname(baseFolder);
+    const legacyPartDir = path.join(parentDir, partIdentifier);
+    if (fs.existsSync(legacyPartDir)) {
+      await fs.remove(legacyPartDir);
+    }
+
+    // 2. Delete metadata JSON for this part from all storage roots and remove from in-memory index
+    const metaDirs = new Set();
+    if (config.storagePath) metaDirs.add(path.join(config.storagePath, '.metadata'));
+    if (config.clientProfiles) {
+      for (const profile of Object.values(config.clientProfiles)) {
+        if (profile?.storagePath) metaDirs.add(path.join(profile.storagePath, '.metadata'));
+      }
+    }
+    for (const metaDir of metaDirs) {
+      const metaFile = path.join(metaDir, `${partIdentifier}.json`);
+      if (fs.existsSync(metaFile)) {
+        await fs.remove(metaFile).catch(() => {});
+      }
+    }
+    if (cachedMetadataIndex) {
+      cachedMetadataIndex.delete(partIdentifier);
+    }
+    metadataIndexVersion++;
+    if (typeof invalidateBoxesListResponseCache === 'function') {
+      invalidateBoxesListResponseCache();
+    }
+
+    // 3. Best-effort cleanup of this part's files on S3 if S3 is configured
+    try {
+      const itemClient = getItemClient(baseIsbn, partMeta || baseMeta);
+      const eff = getEffectiveS3Config({}, itemClient);
+      if (eff.isConfigured) {
+        const s3 = getS3Client(eff);
+        const captureDate = getIsbnCaptureDate(baseIsbn, baseFolder, partMeta || baseMeta);
+        let s3FolderPrefix = eff.s3Prefix || '';
+        const resolvedLot = partMeta?.lotNumber || baseMeta?.lotNumber || '';
+        if (/\{lot(?:number)?\}/i.test(s3FolderPrefix) && resolvedLot) {
+          s3FolderPrefix = s3FolderPrefix.replace(/\{lot(?:number)?\}/gi, resolvedLot);
+        }
+        if (/\{date\}/i.test(s3FolderPrefix)) {
+          s3FolderPrefix = s3FolderPrefix.replace(/\{date\}/gi, captureDate);
+        } else if (/\/\d{4}-\d{2}-\d{2}\/$/.test(s3FolderPrefix)) {
+          s3FolderPrefix = s3FolderPrefix.replace(/\/\d{4}-\d{2}-\d{2}\/$/, `/${captureDate}/`);
+        } else {
+          s3FolderPrefix = `${s3FolderPrefix}${captureDate}/`;
+        }
+        if (!s3FolderPrefix.endsWith('/')) s3FolderPrefix += '/';
+        const s3BaseFolderKey = `${s3FolderPrefix}${baseIsbn}`;
+
+        const listRes = await s3.send(new ListObjectsV2Command({
+          Bucket: eff.s3Bucket,
+          Prefix: `${s3BaseFolderKey}/`
+        }));
+
+        if (listRes.Contents && listRes.Contents.length > 0) {
+          for (const obj of listRes.Contents) {
+            const fileName = obj.Key.split('/').pop() || '';
+            if (getPartNumber(fileName) === partNumber) {
+              console.log(`[removePart] Deleting removed part file from S3: ${obj.Key}`);
+              await s3.send(new DeleteObjectCommand({
+                Bucket: eff.s3Bucket,
+                Key: obj.Key
+              })).catch(() => {});
+            }
+          }
+        }
+      }
+    } catch (s3CleanErr) {
+      console.warn('[removePart] S3 cleanup warning:', s3CleanErr.message);
+    }
+
+    // 4. Recalculate existing parts and updated totalParts
+    const existingParts = await findExistingParts(baseIsbn);
+    const maxRemainingPart = existingParts.reduce((max, p) => Math.max(max, p.partNumber), 1);
+    const requestedTotal = Number(reqTotalParts);
+    const newTotalParts = Number.isInteger(requestedTotal) && requestedTotal >= maxRemainingPart
+      ? requestedTotal
+      : Math.max(maxRemainingPart, partNumber - 1);
+
+    // Update totalParts in base metadata and remaining parts' metadata
+    if (baseMeta) {
+      baseMeta.totalParts = newTotalParts;
+      baseMeta.updatedAt = new Date().toISOString();
+      await saveIsbnMetadata(baseIsbn, baseMeta);
+    }
+    for (const p of existingParts) {
+      if (p.metadata) {
+        p.metadata.totalParts = newTotalParts;
+        p.metadata.updatedAt = new Date().toISOString();
+        await saveIsbnMetadata(p.identifier, p.metadata);
+      }
+    }
+
+    if (currentSession && getBaseIsbn(currentSession.activeIsbn) === baseIsbn) {
+      currentSession.totalParts = newTotalParts;
+      currentSession.existingParts = existingParts;
+    }
+
+    res.json({
+      success: true,
+      baseIsbn,
+      removedPartNumber: partNumber,
+      deletedLocalFiles,
+      totalParts: newTotalParts,
+      existingParts
+    });
+  } catch (err) {
+    console.error('[removePart] Error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Save a captured shot (1 through 7)
 app.post('/api/capture/save-shot', async (req, res) => {
   try {

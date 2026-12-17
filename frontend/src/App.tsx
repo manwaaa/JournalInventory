@@ -1675,6 +1675,47 @@ export function App() {
     }
   };
 
+  const handleRemovePart = async (partNum: number, shotsCount: number = 0) => {
+    if (!activeIsbn || partNum < 2) return;
+    const baseIsbnOnly = activeIsbn.replace(/(_Copy\d+|_Part\d+)+$/i, '');
+    const confirmMsg = shotsCount > 0
+      ? `Remove Part ${partNum} from ${baseIsbnOnly}?\n\nThis will delete its ${shotsCount} captured photo(s) from local storage and S3.`
+      : `Remove excess Part ${partNum} from ${baseIsbnOnly}?`;
+    if (!window.confirm(confirmMsg)) return;
+
+    try {
+      const targetTotal = Math.max(1, partNum - 1);
+      const res = await fetch('/api/capture/remove-part', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          isbn: baseIsbnOnly,
+          partNumber: partNum,
+          totalParts: targetTotal
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to remove part');
+
+      const updatedTotal = data.totalParts || targetTotal;
+      setTotalParts(updatedTotal);
+      setExistingParts(data.existingParts || []);
+      setToastAlert({
+        message: `Removed Part ${partNum}. Book set now has ${updatedTotal} part${updatedTotal === 1 ? '' : 's'}.`,
+        type: 'success'
+      });
+      playAudioCue('success');
+
+      if (activePartNumber === partNum) {
+        const fallbackPart = Math.max(1, partNum - 1);
+        await handleProcessIsbn(baseIsbnOnly, false, `${baseIsbnOnly}_Part${fallbackPart}`, fallbackPart, false, updatedTotal);
+      }
+    } catch (e: any) {
+      setToastAlert({ message: e.message || 'Error removing part', type: 'error' });
+      playAudioCue('error');
+    }
+  };
+
   // Close current active session without deleting saved local files
   const handleCloseSession = async () => {
     playAudioCue('click');
@@ -2366,34 +2407,59 @@ export function App() {
                         <Layers className="w-3.5 h-3.5 text-indigo-500" />
                         <span>Parts:</span>
                       </span>
-                      {Array.from({ length: Math.max(totalParts || 3, existingParts.length) }, (_, i) => i + 1).map((pNum) => {
-                        const partData = existingParts.find(p => p.partNumber === pNum);
-                        const isActive = activePartNumber === pNum;
-                        const isPartComplete = partData?.isComplete || (isActive && totalCapturedShots >= 7);
-                        const pCount = isActive ? totalCapturedShots : (partData?.shotsCount || 0);
+                      {(() => {
+                        const displayCount = Math.max(totalParts || 3, existingParts.length);
+                        return Array.from({ length: displayCount }, (_, i) => i + 1).map((pNum) => {
+                          const partData = existingParts.find(p => p.partNumber === pNum);
+                          const isActive = activePartNumber === pNum;
+                          const isPartComplete = partData?.isComplete || (isActive && totalCapturedShots >= 7);
+                          const pCount = isActive ? totalCapturedShots : (partData?.shotsCount || 0);
+                          const canRemove = pNum > 1 && pNum === displayCount;
 
-                        return (
-                          <button
-                            key={pNum}
-                            onClick={() => {
-                              const baseIsbnOnly = activeIsbn.replace(/(_Copy\d+|_Part\d+)+$/i, '');
-                              handleProcessIsbn(baseIsbnOnly, false, `${baseIsbnOnly}_Part${pNum}`, pNum, false, totalParts);
-                            }}
-                            className={`px-3 py-1 rounded-lg text-xs font-bold transition-all flex items-center space-x-1.5 cursor-pointer border ${
-                              isActive
-                                ? 'bg-indigo-600 text-white border-indigo-700 shadow-sm ring-2 ring-indigo-300 dark:ring-indigo-800'
-                                : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-750'
-                            }`}
-                          >
-                            <span>Part {pNum}</span>
-                            <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono ${
-                              isActive ? 'bg-indigo-700 text-indigo-100' : 'bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-400'
-                            }`}>
-                              {isPartComplete ? '7/7 ✓' : `${pCount}/7`}
-                            </span>
-                          </button>
-                        );
-                      })}
+                          return (
+                            <div
+                              key={pNum}
+                              className={`inline-flex items-center rounded-lg border transition-all ${
+                                isActive
+                                  ? 'bg-indigo-600 text-white border-indigo-700 shadow-sm ring-2 ring-indigo-300 dark:ring-indigo-800'
+                                  : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-750'
+                              }`}
+                            >
+                              <button
+                                onClick={() => {
+                                  const baseIsbnOnly = activeIsbn.replace(/(_Copy\d+|_Part\d+)+$/i, '');
+                                  handleProcessIsbn(baseIsbnOnly, false, `${baseIsbnOnly}_Part${pNum}`, pNum, false, totalParts);
+                                }}
+                                className={`py-1 text-xs font-bold flex items-center space-x-1.5 cursor-pointer ${canRemove ? 'pl-3 pr-1.5' : 'px-3'}`}
+                              >
+                                <span>Part {pNum}</span>
+                                <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono ${
+                                  isActive ? 'bg-indigo-700 text-indigo-100' : 'bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-400'
+                                }`}>
+                                  {isPartComplete ? '7/7 ✓' : `${pCount}/7`}
+                                </span>
+                              </button>
+                              {canRemove && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleRemovePart(pNum, pCount);
+                                  }}
+                                  className={`p-1 mr-1 rounded-md transition-colors cursor-pointer ${
+                                    isActive
+                                      ? 'text-indigo-200 hover:text-white hover:bg-indigo-700'
+                                      : 'text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50'
+                                  }`}
+                                  title={`Remove excess Part ${pNum}`}
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
+                          );
+                        });
+                      })()}
 
                       <button
                         onClick={() => {
@@ -2702,26 +2768,49 @@ export function App() {
               )}
 
               <div className="grid grid-cols-3 gap-2">
-                {Array.from({ length: totalParts || 3 }, (_, i) => i + 1).map(pNum => {
-                  const baseIsbnOnly = activeIsbn.replace(/(_Copy\d+|_Part\d+)+$/i, '');
-                  const isActive = activePartNumber === pNum;
-                  return (
-                    <button
-                      key={pNum}
-                      onClick={() => {
-                        setShowMultiPartModal(false);
-                        handleProcessIsbn(baseIsbnOnly, false, `${baseIsbnOnly}_Part${pNum}`, pNum, false, totalParts);
-                      }}
-                      className={`py-2 px-3 rounded-xl text-xs font-bold border transition-colors cursor-pointer ${
-                        isActive
-                          ? 'bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 border-indigo-300'
-                          : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-50'
-                      }`}
-                    >
-                      {isActive ? `Part ${pNum} (Active)` : `Go to Part ${pNum}`}
-                    </button>
-                  );
-                })}
+                {(() => {
+                  const modalCount = Math.max(totalParts || 3, existingParts.length);
+                  return Array.from({ length: modalCount }, (_, i) => i + 1).map(pNum => {
+                    const baseIsbnOnly = activeIsbn.replace(/(_Copy\d+|_Part\d+)+$/i, '');
+                    const isActive = activePartNumber === pNum;
+                    const partData = existingParts.find(p => p.partNumber === pNum);
+                    const pCount = isActive ? totalCapturedShots : (partData?.shotsCount || 0);
+                    const canRemove = pNum > 1 && pNum === modalCount;
+                    return (
+                      <div
+                        key={pNum}
+                        className={`flex items-center rounded-xl border transition-colors ${
+                          isActive
+                            ? 'bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 border-indigo-300'
+                            : 'bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        <button
+                          onClick={() => {
+                            setShowMultiPartModal(false);
+                            handleProcessIsbn(baseIsbnOnly, false, `${baseIsbnOnly}_Part${pNum}`, pNum, false, totalParts);
+                          }}
+                          className={`flex-1 py-2 text-xs font-bold cursor-pointer ${canRemove ? 'pl-2.5 pr-1 text-left' : 'px-3 text-center'}`}
+                        >
+                          {isActive ? `Part ${pNum} (Active)` : `Go to Part ${pNum}`}
+                        </button>
+                        {canRemove && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleRemovePart(pNum, pCount);
+                            }}
+                            className="p-1.5 mr-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors cursor-pointer"
+                            title={`Remove excess Part ${pNum}`}
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  });
+                })()}
               </div>
             </div>
 
