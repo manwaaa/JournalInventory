@@ -1108,7 +1108,8 @@ export function useCamera() {
     canvas.width = isSwapped ? cropH : cropW;
     canvas.height = isSwapped ? cropW : cropH;
 
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    // NOTE: no willReadFrequently here — a CPU-backed canvas makes drawImage(video) return black on some GPU/webcam drivers
+    const ctx = canvas.getContext('2d');
     if (!ctx) return null;
 
     ctx.imageSmoothingEnabled = true;
@@ -1128,13 +1129,21 @@ export function useCamera() {
     ctx.restore();
     ctx.filter = 'none';
 
-    // Verify frame is not completely black/empty
+    // Verify frame is not completely black/empty (sample a downscaled copy of the WHOLE frame, not just a corner)
     try {
-      const sample = ctx.getImageData(0, 0, Math.min(canvas.width, 80), Math.min(canvas.height, 80)).data;
-      let nonZero = 0;
-      for (let i = 0; i < sample.length; i += 4) {
-        if (sample[i] > 10 || sample[i + 1] > 10 || sample[i + 2] > 10) {
-          nonZero++;
+      const probe = document.createElement('canvas');
+      probe.width = 64;
+      probe.height = 64;
+      const pctx = probe.getContext('2d', { willReadFrequently: true });
+      let nonZero = 1;
+      if (pctx) {
+        pctx.drawImage(canvas, 0, 0, 64, 64);
+        const sample = pctx.getImageData(0, 0, 64, 64).data;
+        nonZero = 0;
+        for (let i = 0; i < sample.length; i += 4) {
+          if (sample[i] > 4 || sample[i + 1] > 4 || sample[i + 2] > 4) {
+            nonZero++;
+          }
         }
       }
       if (nonZero === 0) {
@@ -1180,7 +1189,7 @@ export function useCamera() {
 
   // Capture high-resolution snapshot (uses hardware ImageCapture still-photo pin when enabled, with seamless video fallback)
   const captureSnapshot = useCallback(async (options?: number | CaptureOptions): Promise<CaptureResult | null> => {
-    if (!videoRef.current || !isStreaming) return null;
+    if (!videoRef.current) return null;
     const video = videoRef.current;
 
     const opts: CaptureOptions = typeof options === 'number'
@@ -1289,27 +1298,60 @@ export function useCamera() {
     }
 
     // 2. Fallback / Stream Mode: Capture full frame directly from live high-res video stream
-    if (
-      video.readyState < 2 ||
-      !video.videoWidth ||
-      !video.videoHeight ||
-      video.videoWidth < 20 ||
-      video.videoHeight < 20 ||
-      video.paused ||
-      video.ended
-    ) {
+    const frameReady = () =>
+      video.readyState >= 2 &&
+      video.videoWidth >= 20 &&
+      video.videoHeight >= 20 &&
+      !video.ended;
+
+    // takePhoto() or a heartbeat restart can briefly stall/pause the stream — wait up to ~2s for a frame
+    if (!frameReady() || video.paused) {
+      if (video.paused) {
+        try { await video.play(); } catch (e) {}
+      }
+      const deadline = Date.now() + 2000;
+      while (!frameReady() && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    }
+
+    if (!frameReady()) {
       console.warn('[useCamera] Camera frame not ready yet (readyState: ' + video.readyState + ', dimensions: ' + video.videoWidth + 'x' + video.videoHeight + ')');
       return null;
     }
 
-    return renderSourceToCaptureResult(
+    let result = renderSourceToCaptureResult(
       video,
       video.videoWidth,
       video.videoHeight,
       opts,
       false
     );
-  }, [isStreaming, renderSourceToCaptureResult]);
+    if (!result) {
+      // Frame may have been blank during a stream hiccup — retry once after a short delay
+      await new Promise((r) => setTimeout(r, 300));
+      if (frameReady()) {
+        result = renderSourceToCaptureResult(video, video.videoWidth, video.videoHeight, opts, false);
+      }
+    }
+    if (!result && streamRef.current && 'ImageCapture' in window) {
+      // Last resort: grab a frame straight from the track (bypasses <video> element / GPU readback issues)
+      const track = streamRef.current.getVideoTracks()[0];
+      if (track && track.readyState === 'live') {
+        try {
+          const bitmap: ImageBitmap = await new (window as any).ImageCapture(track).grabFrame();
+          try {
+            result = renderSourceToCaptureResult(bitmap, bitmap.width, bitmap.height, opts, false);
+          } finally {
+            bitmap.close();
+          }
+        } catch (e) {
+          console.warn('[useCamera] grabFrame fallback failed:', e);
+        }
+      }
+    }
+    return result;
+  }, [selectedDeviceId, renderSourceToCaptureResult]);
 
   // Initialize / switch camera when selectedDeviceId changes
   useEffect(() => {
