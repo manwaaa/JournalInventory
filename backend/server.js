@@ -5338,7 +5338,7 @@ function buildS3PhotoPathsFromFiles(bucket, files = []) {
 // -------------------------------------------------------------
 // S3 QC, Physical Book Inspection & Arun Pre-Processing Inventory Report Generator
 // -------------------------------------------------------------
-async function generateJaguarQcExport({ targetLot = 'Lot-159J', scope = 'captured', targetBox = '', targetDate = '', client = 'Jaguar' }) {
+async function generateJaguarQcExport({ targetLot = 'Lot-159J', scope = 'captured', targetBox = '', targetDate = '', client = 'Jaguar', search = '', filter = 'all' }) {
   const isMustang = client.toLowerCase() === 'mustang' || targetLot.toLowerCase().includes('journalverificationimages') || targetLot.toLowerCase().includes('mustang');
   const bucket = isMustang ? 'innoscanmussgp1-s3' : 'innoscanjagjx1-s3';
   const cleanTargetLot = targetLot || (isMustang ? 'JournalVerificationImages' : 'Lot-159J');
@@ -5427,7 +5427,7 @@ async function generateJaguarQcExport({ targetLot = 'Lot-159J', scope = 'capture
     'QA STATUS'
   ];
 
-  const projectLabel = isMustang ? 'Mustang Journals' : 'Jaguar Journals';
+  const projectLabel = isMustang ? 'Mustang Journal' : 'Jaguar Journal';
 
   function buildRow(item, _sNoVal, s3Entry) {
     const cleanIsbn = String(item.isbn || '').trim();
@@ -5564,6 +5564,42 @@ async function generateJaguarQcExport({ targetLot = 'Lot-159J', scope = 'capture
         });
       }
     }
+  }
+
+  // Apply S3 Explorer search (including multi-ISBN search) & status filter so export matches the shown list
+  const cleanSearch = String(search || '').toLowerCase().trim();
+  const cleanFilter = String(filter || 'all').toLowerCase().trim();
+  if (cleanSearch || (cleanFilter && cleanFilter !== 'all')) {
+    const searchTokens = cleanSearch.split(/[\s,;]+/).filter(Boolean);
+    const multiIsbnSearch = searchTokens.length > 1 && searchTokens.every(token => /^[0-9x-]{8,}$/.test(token));
+    const normalizedSearchTokens = searchTokens.map(token => token.replace(/-/g, ''));
+
+    itemsToExport = itemsToExport.filter((it) => {
+      const isbnStr = String(it.isbn || '').trim();
+      const s3Data = it._s3Data || s3Map.get(isbnStr);
+      const partsCount = s3Data?.partsCount || (s3Data ? detectPartsCount(s3Data.files) : (parseInt(it.parts, 10) || 1));
+      const shots = s3Data?.shots || verifyJournalShots(s3Data?.files || [], partsCount);
+      const isComplete = Boolean(shots.allComplete);
+      const isMultiPart = Boolean(partsCount > 1);
+
+      if (cleanFilter === 'complete' && !isComplete) return false;
+      if (cleanFilter === 'incomplete' && isComplete) return false;
+      if (cleanFilter === 'multipart' && !isMultiPart) return false;
+
+      if (cleanSearch) {
+        const normalizedIsbn = isbnStr.toLowerCase().replace(/-/g, '');
+        const matchIsbn = multiIsbnSearch
+          ? normalizedSearchTokens.includes(normalizedIsbn)
+          : normalizedIsbn.includes(cleanSearch.replace(/-/g, ''));
+        const title = String(it.title || it.journalName || '').toLowerCase();
+        const boxNo = String(it.boxNumber || '').toLowerCase();
+        const publisher = String(it.publisher || '').toLowerCase();
+        if (!matchIsbn && !title.includes(cleanSearch) && !boxNo.includes(cleanSearch) && !publisher.includes(cleanSearch)) {
+          return false;
+        }
+      }
+      return true;
+    });
   }
 
   // Sort by numeric sNo
@@ -6380,25 +6416,33 @@ app.get('/api/s3/image-proxy', async (req, res) => {
   }
 });
 
-// 5. 1-Click Export S3 Delivery Certificate & QC Verification (Exact 25-Column Format)
-app.get(['/api/s3/export-delivery-certificate', '/api/s3/export-qc-report'], async (req, res) => {
+// 5. 1-Click Export S3 Delivery Certificate & QC Verification (Supports GET & POST for large multi-ISBN searches)
+app.all(['/api/s3/export-delivery-certificate', '/api/s3/export-qc-report'], async (req, res) => {
+  if (req.method !== 'GET' && req.method !== 'POST') {
+    return res.status(405).json({ error: 'Method not allowed' });
+  }
   try {
-    const client = req.query.client || config.activeClient || 'Jaguar';
-    const targetLot = req.query.lotNumber || 'Lot-159J';
-    const targetBox = req.query.boxNumber || '';
-    const targetDate = req.query.date || '';
-    const scope = (req.query.scope || 'captured').toLowerCase();
+    const params = req.method === 'POST' ? { ...(req.query || {}), ...(req.body || {}) } : (req.query || {});
+    const client = params.client || config.activeClient || 'Jaguar';
+    const targetLot = params.lotNumber || 'Lot-159J';
+    const targetBox = params.boxNumber || '';
+    const targetDate = params.date || '';
+    const search = params.search || '';
+    const filter = params.filter || 'all';
+    const scope = (params.scope || 'captured').toLowerCase();
     const isJaguar = client.toLowerCase() === 'jaguar' || targetLot.toLowerCase().includes('159') || targetLot.toLowerCase().includes('156');
     const isMustang = client.toLowerCase() === 'mustang' || targetLot.toLowerCase().includes('journalverificationimages');
-    const requestedFormat = (req.query.format || 'xlsx').toLowerCase();
+    const requestedFormat = (params.format || 'xlsx').toLowerCase();
 
-    // Export the official 25-column Book Confirmation and QC Verification document
+    // Export the official Book Confirmation and QC Verification document
     if (isJaguar || isMustang || req.path.includes('export-qc-report') || scope === 'captured') {
       const qcResult = await generateJaguarQcExport({
         targetLot,
         scope,
         targetBox,
         targetDate,
+        search,
+        filter,
         client: isMustang ? 'Mustang' : 'Jaguar'
       });
 

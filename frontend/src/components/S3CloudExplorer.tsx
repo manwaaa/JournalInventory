@@ -415,9 +415,21 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
       const clientParam = activeBucket.includes('mussgp') ? 'Mustang' : 'Jaguar';
       const lotParam = selectedLot || (activeBucket.includes('mussgp') ? 'JournalVerificationImages' : 'Lot-159J');
       const dateParam = exportScope === 'selected_date' && selectedDate !== 'all' ? selectedDate : '';
-      const url = `/api/s3/export-qc-report?client=${clientParam}&lotNumber=${encodeURIComponent(lotParam)}&date=${encodeURIComponent(dateParam)}&scope=captured&format=${format}`;
-      
-      const res = await fetch(url);
+      const trimmedSearch = searchQuery.trim();
+
+      const res = await fetch('/api/s3/export-qc-report', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          client: clientParam,
+          lotNumber: lotParam,
+          date: dateParam,
+          scope: 'captured',
+          format,
+          search: trimmedSearch,
+          filter: activeFilter
+        })
+      });
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
         throw new Error(errData.error || 'Failed to generate export file');
@@ -427,10 +439,11 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
       const a = document.createElement('a');
       a.href = downloadUrl;
       const dateTag = dateParam ? `_${dateParam}` : '';
+      const filterTag = trimmedSearch ? '_Filtered' : '';
       const prefixTag = activeBucket.includes('mussgp')
         ? `Mustang_${selectedLot || 'JournalVerificationImages'}`
         : (selectedLot || 'Lot-159J');
-      a.download = `${prefixTag}_Captured_Journals_QC_Verification${dateTag}.${format}`;
+      a.download = `${prefixTag}_Captured_Journals_QC_Verification${dateTag}${filterTag}.${format}`;
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -515,8 +528,16 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
                   onClick={() => handleExport('xlsx', 'entire_lot')}
                   className="w-full text-left px-3.5 py-2.5 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 text-slate-700 dark:text-slate-200 flex flex-col cursor-pointer transition-colors"
                 >
-                  <span className="font-bold text-emerald-800 dark:text-emerald-400">Export {selectedLot} to Excel (.xlsx)</span>
-                  <span className="text-[10px] text-slate-500 dark:text-slate-400">Only {stats.totalJournals.toLocaleString()} journals in {selectedLot} with 7-shot QC verification</span>
+                  <span className="font-bold text-emerald-800 dark:text-emerald-400">
+                    {searchQuery.trim()
+                      ? `Export Searched Journals (${totalItems.toLocaleString()}) to Excel (.xlsx)`
+                      : `Export ${selectedLot} to Excel (.xlsx)`}
+                  </span>
+                  <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                    {searchQuery.trim()
+                      ? `Only the ${totalItems.toLocaleString()} searched journal(s) currently shown in the list`
+                      : `Only ${stats.totalJournals.toLocaleString()} journals in ${selectedLot} with 7-shot QC verification`}
+                  </span>
                 </button>
 
                 {selectedDate !== 'all' && (
@@ -525,7 +546,11 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
                     className="w-full text-left px-3.5 py-2.5 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 text-slate-700 dark:text-slate-200 flex flex-col cursor-pointer transition-colors"
                   >
                     <span className="font-bold text-indigo-700 dark:text-indigo-300">Export Date ({selectedDate}) to Excel</span>
-                    <span className="text-[10px] text-slate-500 dark:text-slate-400">Only journals captured on {selectedDate}</span>
+                    <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                      {searchQuery.trim()
+                        ? `Only searched journals captured on ${selectedDate}`
+                        : `Only journals captured on ${selectedDate}`}
+                    </span>
                   </button>
                 )}
 
@@ -535,8 +560,16 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
                   onClick={() => handleExport('csv', 'entire_lot')}
                   className="w-full text-left px-3.5 py-2 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 flex flex-col cursor-pointer transition-colors"
                 >
-                  <span className="font-bold text-slate-800 dark:text-white">Export {selectedLot} to CSV (.csv)</span>
-                  <span className="text-[10px] text-slate-500 dark:text-slate-400">Raw 25-column format for {selectedLot} matching client delivery</span>
+                  <span className="font-bold text-slate-800 dark:text-white">
+                    {searchQuery.trim()
+                      ? `Export Searched Journals (${totalItems.toLocaleString()}) to CSV (.csv)`
+                      : `Export ${selectedLot} to CSV (.csv)`}
+                  </span>
+                  <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                    {searchQuery.trim()
+                      ? `Only the ${totalItems.toLocaleString()} searched journal(s) currently shown in the list`
+                      : `Raw Manifest format for ${selectedLot} matching client delivery`}
+                  </span>
                 </button>
               </div>
             )}
