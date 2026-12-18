@@ -1222,7 +1222,7 @@ async function selfHealAllMetadataWithManifest(force = false) {
     if (!fs.existsSync(metaDir)) return;
 
     const healMarkerPath = path.join(metaDir, '.self_heal_state.json');
-    const currentSignature = `${manifestData.lastUpdated || ''}|${manifestData.totalCount || manifestData.items.length}|${config.storagePath}`;
+    const currentSignature = `${manifestData.lastUpdated || ''}|${manifestData.totalCount || manifestData.items.length}|${config.storagePath}|boxbackfill-v1`;
     if (!force && fs.existsSync(healMarkerPath)) {
       try {
         const marker = await fs.readJson(healMarkerPath);
@@ -1294,6 +1294,64 @@ async function selfHealAllMetadataWithManifest(force = false) {
           await fs.writeJson(metaPath, metadata, { spaces: 2 });
           updateMetadataIndexEntry(cleanIsbn, metadata);
           healedCount++;
+        }
+
+        // Backfill _boxes/<Lot>__<Box> if Box A (shot 1) or Box B (shot 2) was captured in the ISBN folder
+        // before the manifest had Lot/Box info (or if the _boxes copy is missing)
+        if (metadata.lotNumber && !isUnassignedLot(metadata.lotNumber) && metadata.boxNumber && canonicalizeBoxNumber(metadata.boxNumber)) {
+          const hasLocalShot1 = Boolean(metadata.shots?.[1] && !metadata.shots[1].inheritedFromBox);
+          const hasLocalShot2 = Boolean(metadata.shots?.[2] && !metadata.shots[2].inheritedFromBox);
+          if (hasLocalShot1 || hasLocalShot2) {
+            const existingBoxShots = getBoxShots(metadata.lotNumber, metadata.boxNumber);
+            const needBackfill1 = hasLocalShot1 && !existingBoxShots.hasBoxShot;
+            const needBackfill2 = hasLocalShot2 && !existingBoxShots.hasUnboxShot;
+            if (needBackfill1 || needBackfill2) {
+              const isbnFolder = getFolderForIdentifier(cleanIsbn);
+              const targetClient = isJaguarLot(metadata.lotNumber) ? 'Jaguar' : 'Mustang';
+              if (needBackfill1) {
+                const s1File = findShotFileInFolder(isbnFolder, 1, cleanIsbn);
+                if (s1File) {
+                  const s1Path = path.join(isbnFolder, s1File);
+                  if (isValidImageFile(s1Path)) {
+                    const buf1 = await fs.readFile(s1Path).catch(() => null);
+                    if (buf1) {
+                      await saveBoxShotToFile(
+                        metadata.lotNumber,
+                        metadata.boxNumber,
+                        1,
+                        buf1,
+                        metadata.shots[1]?.blurScore ?? null,
+                        targetClient,
+                        metadata.station || getLocalStationName(),
+                        metadata.shots[1]?.savedAt || null
+                      ).catch(() => {});
+                    }
+                  }
+                }
+              }
+              if (needBackfill2) {
+                const s2File = findShotFileInFolder(isbnFolder, 2, cleanIsbn);
+                if (s2File) {
+                  const s2Path = path.join(isbnFolder, s2File);
+                  if (isValidImageFile(s2Path)) {
+                    const buf2 = await fs.readFile(s2Path).catch(() => null);
+                    if (buf2) {
+                      await saveBoxShotToFile(
+                        metadata.lotNumber,
+                        metadata.boxNumber,
+                        2,
+                        buf2,
+                        metadata.shots[2]?.blurScore ?? null,
+                        targetClient,
+                        metadata.station || getLocalStationName(),
+                        metadata.shots[2]?.savedAt || null
+                      ).catch(() => {});
+                    }
+                  }
+                }
+              }
+            }
+          }
         }
       }
     }
