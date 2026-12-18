@@ -940,14 +940,7 @@ export function App() {
         return;
       }
 
-      if (data.hasDuplicateCopies && data.existingCopies?.some((c: ExistingCopy) => c.isComplete)) {
-        setDuplicateModal({
-          baseIsbn: data.baseIsbn,
-          existingCopies: data.existingCopies
-        });
-        return;
-      }
-
+      // Open existing journals directly (no "Existing Copy Detected" modal) so operators can immediately retake any shot
       setDuplicateModal(null);
       setActiveIsbn(data.isbn);
       setIsbnInput(data.isbn);
