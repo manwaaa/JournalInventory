@@ -186,6 +186,12 @@ export function App() {
   const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null);
   const [systemConfig, setSystemConfig] = useState<SystemConfig | null>(null);
   const [activeClient, setActiveClient] = useState<string>('Mustang');
+
+  // Sync global project theme (Mustang = Blue, Jaguar = Green) on <html>
+  useEffect(() => {
+    const isJag = (activeClient || 'Mustang').toLowerCase() === 'jaguar';
+    document.documentElement.dataset.client = isJag ? 'jaguar' : 'mustang';
+  }, [activeClient]);
   
   // Dynamic Lot and Box numbers automatically populated from manifest
   const [lotNumber, setLotNumber] = useState<string>('');
@@ -2079,6 +2085,7 @@ export function App() {
           <div key="s3-explorer-panel" className="w-full flex-1 flex flex-col min-h-0 h-full overflow-hidden animate-page-transition">
             <S3CloudExplorer
               activeClient={activeClient}
+              currentLot={lotNumber}
               onOpenCaptureForIsbn={(isbn) => {
                 setViewMode('CAPTURE');
                 handleProcessIsbn(isbn);
@@ -2129,8 +2136,8 @@ export function App() {
                       </span>
                       <span className={`text-[10px] font-extrabold px-2.5 py-0.5 rounded-full border shadow-xs transition-all duration-300 ${
                         activeClient.toLowerCase() === 'jaguar'
-                          ? 'bg-purple-50 dark:bg-purple-950/60 text-purple-800 dark:text-purple-300 border-purple-300 dark:border-purple-800 ring-2 ring-purple-500/10'
-                          : 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-800 ring-2 ring-amber-500/10'
+                          ? 'bg-green-50 dark:bg-green-950/60 text-green-800 dark:text-green-300 border-green-300 dark:border-green-800 ring-2 ring-green-500/10'
+                          : 'bg-blue-50 dark:bg-blue-950/60 text-blue-800 dark:text-blue-300 border-blue-300 dark:border-blue-800 ring-2 ring-blue-500/10 keep-mustang-blue'
                       }`}>
                         {activeClient.toLowerCase() === 'jaguar' ? '🐆 Client: Jaguar' : '🐎 Client: Mustang'}
                       </span>

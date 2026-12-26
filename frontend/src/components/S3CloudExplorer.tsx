@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { 
   Cloud, 
@@ -86,16 +86,48 @@ interface S3ExplorerStats {
 
 interface S3CloudExplorerProps {
   activeClient?: string;
+  currentLot?: string;
   onOpenCaptureForIsbn?: (isbn: string) => void;
 }
 
+const isMustangBucketName = (bucket: string) => bucket.includes('mussgp') || bucket.includes('mustang');
+const getBucketForClient = (client?: string) =>
+  String(client || '').toLowerCase() === 'mustang' ? 'innoscanmussgp1-s3' : 'innoscanjagjx1-s3';
+const getBucketDisplayName = (bucket: string) => {
+  if (isMustangBucketName(bucket)) return 'MUSTANG';
+  if (bucket.includes('jagjx') || bucket.toLowerCase().includes('jaguar')) return 'JAGUAR';
+  return bucket;
+};
+const normalizeLotKey = (val?: string) =>
+  String(val || '').trim().toLowerCase().replace(/^lot[\s_-]*/i, '').replace(/[^a-z0-9]/g, '');
+const doesLotMatchClient = (lot: string, isMustang: boolean) => {
+  const key = normalizeLotKey(lot);
+  if (!key || key === 'unassigned' || key === 'unassignedlot') return false;
+  const isJagLot = key.includes('j');
+  return isMustang ? !isJagLot : isJagLot;
+};
+const findMatchingLot = (targetLot: string | undefined, lots: string[]) => {
+  if (!targetLot || !Array.isArray(lots) || lots.length === 0) return '';
+  const lower = targetLot.trim().toLowerCase();
+  const exact = lots.find(l => l.toLowerCase() === lower);
+  if (exact) return exact;
+  const key = normalizeLotKey(targetLot);
+  if (!key || key === 'unassigned' || key === 'unassignedlot') return '';
+  return lots.find(l => normalizeLotKey(l) === key) || '';
+};
+
 export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
-  activeClient = 'Jaguar'
+  activeClient = 'Jaguar',
+  currentLot = ''
 }) => {
   const [buckets, setBuckets] = useState<string[]>(['innoscanjagjx1-s3', 'innoscanmussgp1-s3']);
-  const [activeBucket, setActiveBucket] = useState('innoscanjagjx1-s3');
-  const [availableLots, setAvailableLots] = useState<string[]>(['Lot-159J', 'Lot-156J']);
-  const [selectedLot, setSelectedLot] = useState('Lot-159J');
+  const [activeBucket, setActiveBucket] = useState(() => getBucketForClient(activeClient));
+  const [availableLots, setAvailableLots] = useState<string[]>([]);
+  const [selectedLot, setSelectedLot] = useState(() => {
+    const bucket = getBucketForClient(activeClient);
+    const isMustang = isMustangBucketName(bucket);
+    return currentLot && doesLotMatchClient(currentLot, isMustang) ? currentLot : '';
+  });
   const [dates, setDates] = useState<S3DateNode[]>([]);
   const [selectedDate, setSelectedDate] = useState<string>('all');
   const [isTreeExpanded, setIsTreeExpanded] = useState<Record<string, boolean>>({
@@ -103,8 +135,7 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
     'innoscanmussgp1-s3': true,
     'Phase-09': true,
     'innoscanmussgp1': true,
-    'JournalVerificationImages': true,
-    'Lot-159J': true
+    'JournalVerificationImages': true
   });
 
   const [items, setItems] = useState<S3JournalItem[]>([]);
@@ -221,38 +252,63 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [lightboxIndex, inspectModalItem, imageFiles.length]);
 
+  const treeReqIdRef = useRef(0);
+  const itemsReqIdRef = useRef(0);
+
   // 1. Fetch Tree
   const fetchTree = async (forceRefresh = false) => {
+    const reqId = ++treeReqIdRef.current;
     setLoadingTree(true);
     try {
+      const isMustang = isMustangBucketName(activeBucket);
+      const preferredLot = selectedLot || (currentLot && doesLotMatchClient(currentLot, isMustang) ? currentLot : '');
       if (forceRefresh) {
         await fetch('/api/s3/explorer/refresh', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ bucket: activeBucket, lotNumber: selectedLot })
+          body: JSON.stringify({ bucket: activeBucket, lotNumber: preferredLot })
         });
+        if (reqId !== treeReqIdRef.current) return;
         setRefreshNonce(Date.now());
       }
 
-      const res = await fetch(`/api/s3/explorer/tree?bucket=${encodeURIComponent(activeBucket)}&lotNumber=${encodeURIComponent(selectedLot)}`);
+      const res = await fetch(`/api/s3/explorer/tree?bucket=${encodeURIComponent(activeBucket)}&lotNumber=${encodeURIComponent(preferredLot)}`);
+      if (reqId !== treeReqIdRef.current) return;
       if (res.ok) {
         const data = await res.json();
+        if (reqId !== treeReqIdRef.current) return;
         setBuckets(data.buckets?.length ? data.buckets : ['innoscanjagjx1-s3', 'innoscanmussgp1-s3']);
-        if (data.availableLots) setAvailableLots(data.availableLots);
-        if (data.lot && data.lot !== selectedLot && Array.isArray(data.availableLots) && data.availableLots.includes(data.lot)) {
-          setSelectedLot(data.lot);
-          setIsTreeExpanded(prev => ({ ...prev, [data.lot]: true }));
+        const lots: string[] = Array.isArray(data.availableLots) ? data.availableLots : [];
+        if (lots.length > 0) setAvailableLots(lots);
+        const matchedCurrent = !selectedLot && currentLot && doesLotMatchClient(currentLot, isMustang)
+          ? findMatchingLot(currentLot, lots)
+          : '';
+        const resolvedLot = matchedCurrent || data.lot || lots[0] || '';
+        if (resolvedLot && resolvedLot !== selectedLot) {
+          setSelectedLot(resolvedLot);
+        }
+        if (resolvedLot) {
+          setIsTreeExpanded(prev => ({
+            ...prev,
+            [activeBucket]: true,
+            ...(isMustang ? { innoscanmussgp1: true, JournalVerificationImages: true } : { 'Phase-09': true }),
+            [resolvedLot]: true
+          }));
         }
         setDates(data.dates || []);
         if (data.stats) setStats(data.stats);
       }
-      if (forceRefresh) {
+      if (forceRefresh && selectedLot && reqId === treeReqIdRef.current) {
         await fetchItems();
       }
     } catch (err) {
-      console.error('[S3 Explorer] Tree fetch error:', err);
+      if (reqId === treeReqIdRef.current) {
+        console.error('[S3 Explorer] Tree fetch error:', err);
+      }
     } finally {
-      setLoadingTree(false);
+      if (reqId === treeReqIdRef.current) {
+        setLoadingTree(false);
+      }
     }
   };
 
@@ -296,24 +352,49 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
 
   // 2. Fetch Items
   const fetchItems = async () => {
+    if (!selectedLot) return;
+    const reqId = ++itemsReqIdRef.current;
     setLoadingItems(true);
     try {
       const q = encodeURIComponent(searchQuery);
       const url = `/api/s3/explorer/items?bucket=${encodeURIComponent(activeBucket)}&lotNumber=${encodeURIComponent(selectedLot)}&date=${encodeURIComponent(selectedDate)}&search=${q}&filter=${activeFilter}&page=${page}&limit=${pageSize}`;
       const res = await fetch(url);
+      if (reqId !== itemsReqIdRef.current) return;
       if (res.ok) {
         const data = await res.json();
+        if (reqId !== itemsReqIdRef.current) return;
         setItems(data.items || []);
         setTotalItems(data.total || 0);
         setTotalPages(data.totalPages || 1);
         if (data.stats) setStats(data.stats);
       }
     } catch (err) {
-      console.error('[S3 Explorer] Items fetch error:', err);
+      if (reqId === itemsReqIdRef.current) {
+        console.error('[S3 Explorer] Items fetch error:', err);
+      }
     } finally {
-      setLoadingItems(false);
+      if (reqId === itemsReqIdRef.current) {
+        setLoadingItems(false);
+      }
     }
   };
+
+  // Automatically follow the Navbar client switcher (Mustang <-> Jaguar) and jump to the current/latest lot
+  useEffect(() => {
+    const targetBucket = getBucketForClient(activeClient);
+    setActiveBucket(prev => {
+      if (prev === targetBucket) return prev;
+      const isMustang = isMustangBucketName(targetBucket);
+      const nextLot = currentLot && doesLotMatchClient(currentLot, isMustang) ? currentLot : '';
+      setAvailableLots([]);
+      setDates([]);
+      setItems([]);
+      setSelectedLot(nextLot);
+      setSelectedDate('all');
+      setPage(1);
+      return targetBucket;
+    });
+  }, [activeClient, currentLot]);
 
   useEffect(() => {
     fetchTree();
@@ -324,6 +405,7 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
   }, [selectedDate, searchQuery, activeFilter]);
 
   useEffect(() => {
+    if (!selectedLot) return;
     fetchItems();
   }, [activeBucket, selectedLot, selectedDate, searchQuery, activeFilter, page, pageSize]);
 
@@ -336,14 +418,21 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
   };
 
   const handleBucketChange = (b: string) => {
+    if (b === activeBucket) return;
+    const isMustang = isMustangBucketName(b);
+    const nextLot = currentLot && doesLotMatchClient(currentLot, isMustang) ? currentLot : '';
     setActiveBucket(b);
-    if (b.includes('mussgp')) {
-      setSelectedLot('JournalVerificationImages');
-    } else {
-      setSelectedLot('Lot-159J');
-    }
+    setAvailableLots([]);
+    setDates([]);
+    setItems([]);
+    setSelectedLot(nextLot);
     setSelectedDate('all');
     setPage(1);
+    setIsTreeExpanded(prev => ({
+      ...prev,
+      [b]: true,
+      ...(isMustang ? { innoscanmussgp1: true, JournalVerificationImages: true } : { 'Phase-09': true })
+    }));
   };
 
   const copyToClipboard = (text: string, id: string) => {
@@ -461,9 +550,9 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
       <div className="bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 shadow-xs shrink-0">
         {/* Breadcrumb Path */}
         <div className="flex items-center space-x-2 text-xs font-mono text-slate-700 dark:text-slate-300">
-          <div className="flex items-center space-x-1.5 font-bold text-brand-700 dark:text-blue-400">
+          <div className="flex items-center space-x-1.5 font-bold text-brand-700 dark:text-blue-400" title={activeBucket}>
             <Database className="w-4 h-4 text-brand-600 dark:text-blue-400" />
-            <span>{activeBucket}</span>
+            <span>{getBucketDisplayName(activeBucket)}</span>
           </div>
           <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
           <span className="font-bold text-slate-800 dark:text-white bg-slate-100 dark:bg-slate-800 px-2 py-0.5 rounded">
@@ -471,7 +560,7 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
           </span>
           <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
           <span className="font-bold text-purple-900 dark:text-purple-300 bg-purple-50 dark:bg-purple-950/60 px-2 py-0.5 rounded">
-            {`${selectedLot || (activeBucket.includes('mussgp') ? 'Lot-160' : 'Lot-159J')}/`}
+            {`${selectedLot || '...'}/`}
           </span>
           {selectedDate !== 'all' && (
             <>
@@ -619,7 +708,7 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
                       {isTreeExpanded[b] ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
                     </button>
                     <HardDrive className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-brand-600 dark:text-blue-400' : 'text-slate-400'}`} />
-                    <span className="truncate flex-1">{b}</span>
+                    <span className="truncate flex-1" title={b}>{getBucketDisplayName(b)}</span>
                   </div>
 
                   {/* Sub-tree under Active Bucket */}
@@ -751,7 +840,8 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
                                     <div
                                       onClick={() => {
                                         setSelectedLot(lot);
-                                        toggleTreeNode(lot);
+                                        setSelectedDate('all');
+                                        setIsTreeExpanded(prev => ({ ...prev, [lot]: !prev[lot] || !isLotSelected }));
                                       }}
                                       className={`flex items-center justify-between px-2 py-1 rounded cursor-pointer transition-colors ${
                                         isLotSelected
@@ -764,7 +854,7 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
                                         <span>{lot}/</span>
                                       </div>
                                       <span className="text-[10px] text-slate-400 font-sans">
-                                        {lot === 'Lot-159J' ? stats.totalJournals || 4723 : ''}
+                                        {isLotSelected ? stats.totalJournals : ''}
                                       </span>
                                     </div>
 

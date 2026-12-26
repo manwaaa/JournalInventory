@@ -359,7 +359,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 onClick={() => onSelectClient('Mustang')}
                 className={`flex items-center space-x-1.5 px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all duration-200 cursor-pointer ${
                   (activeClient || 'Mustang').toLowerCase() === 'mustang'
-                    ? 'bg-gradient-to-r from-amber-500 to-amber-600 text-white shadow-sm shadow-amber-500/30'
+                    ? 'bg-gradient-to-r from-blue-600 to-blue-700 text-white shadow-sm shadow-blue-500/30 keep-mustang-blue'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-white dark:hover:bg-slate-700/60'
                 }`}
                 title="Client: Mustang (Folder: C:\Journal_Proofs\Mustang | S3: innoscanmussgp1-s3)"
@@ -372,10 +372,10 @@ export const Navbar: React.FC<NavbarProps> = ({
                 onClick={() => onSelectClient('Jaguar')}
                 className={`flex items-center space-x-1.5 px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all duration-200 cursor-pointer ${
                   (activeClient || '').toLowerCase() === 'jaguar'
-                    ? 'bg-gradient-to-r from-indigo-600 to-purple-600 text-white shadow-sm shadow-indigo-500/30'
+                    ? 'bg-gradient-to-r from-emerald-600 to-green-600 text-white shadow-sm shadow-green-500/30'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-white dark:hover:bg-slate-700/60'
                 }`}
-                title="Client: Jaguar (Folder: C:\Journal_Proofs\Jaguar | S3 uploads disabled pending approval)"
+                title="Client: Jaguar (Folder: C:\Journal_Proofs\Jaguar | S3: innoscanjagjx1-s3)"
               >
                 <span>🐆</span>
                 <span className="hidden sm:inline">Jaguar</span>

@@ -314,8 +314,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
               <span className={`px-2 py-0.5 rounded-full text-[11px] font-extrabold ${
                 selectedClient === 'Mustang' 
-                  ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/80 dark:text-amber-300 border border-amber-300' 
-                  : 'bg-purple-100 text-purple-800 dark:bg-purple-950/80 dark:text-purple-300 border border-purple-300'
+                  ? 'bg-blue-100 text-blue-800 dark:bg-blue-950/80 dark:text-blue-300 border border-blue-300 keep-mustang-blue' 
+                  : 'bg-green-100 text-green-800 dark:bg-green-950/80 dark:text-green-300 border border-green-300'
               }`}>
                 Active: {selectedClient}
               </span>
@@ -327,8 +327,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onClick={() => handleClientTabChange('Mustang')}
                 className={`flex items-center justify-center space-x-2 py-2.5 px-3 rounded-xl text-xs font-bold transition-all cursor-pointer border ${
                   selectedClient === 'Mustang'
-                    ? 'bg-gradient-to-r from-amber-500 to-amber-600 text-white shadow-md shadow-amber-500/25 border-amber-600 scale-[1.01]'
-                    : 'bg-white dark:bg-slate-700 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-600 hover:bg-amber-50/50'
+                    ? 'bg-blue-600 text-white shadow-md shadow-blue-500/25 border-blue-600 scale-[1.01] keep-mustang-blue'
+                    : 'bg-white dark:bg-slate-700 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-600 hover:bg-blue-50/50 keep-mustang-blue'
                 }`}
               >
                 <span className="text-sm">🐎</span>
@@ -340,8 +340,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onClick={() => handleClientTabChange('Jaguar')}
                 className={`flex items-center justify-center space-x-2 py-2.5 px-3 rounded-xl text-xs font-bold transition-all cursor-pointer border ${
                   selectedClient === 'Jaguar'
-                    ? 'bg-gradient-to-r from-indigo-600 to-purple-600 text-white shadow-md shadow-indigo-500/25 border-purple-600 scale-[1.01]'
-                    : 'bg-white dark:bg-slate-700 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-600 hover:bg-purple-50/50'
+                    ? 'bg-gradient-to-r from-emerald-600 to-green-600 text-white shadow-md shadow-green-500/25 border-green-600 scale-[1.01]'
+                    : 'bg-white dark:bg-slate-700 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-600 hover:bg-green-50/50'
                 }`}
               >
                 <span className="text-sm">🐆</span>

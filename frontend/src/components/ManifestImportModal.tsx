@@ -881,17 +881,17 @@ export const ManifestImportModal: React.FC<ManifestImportModalProps> = ({
                         <div className="flex items-center justify-center gap-1.5 flex-wrap">
                           <span className={`inline-block px-2 py-0.5 rounded font-mono text-[11px] whitespace-nowrap font-bold ${
                             isJaguarLot(item.lotNumber, undefined, item.client)
-                              ? 'bg-amber-50 text-amber-900 border border-amber-300'
-                              : 'bg-blue-50 text-brand-700 border border-blue-200/80'
+                              ? 'bg-green-50 text-green-900 border border-green-300'
+                              : 'bg-blue-50 text-blue-800 border border-blue-200/80 keep-mustang-blue'
                           }`}>
                             {item.lotNumber || '—'}
                           </span>
                           {isJaguarLot(item.lotNumber, undefined, item.client) ? (
-                            <span className="px-1.5 py-0.5 rounded text-[9px] font-extrabold bg-amber-100 text-amber-900 border border-amber-300 uppercase tracking-wider">
+                            <span className="px-1.5 py-0.5 rounded text-[9px] font-extrabold bg-green-100 text-green-900 border border-green-300 uppercase tracking-wider">
                               🐆 Jaguar
                             </span>
                           ) : (
-                            <span className="px-1.5 py-0.5 rounded text-[9px] font-extrabold bg-blue-100 text-blue-800 border border-blue-300 uppercase tracking-wider">
+                            <span className="px-1.5 py-0.5 rounded text-[9px] font-extrabold bg-blue-100 text-blue-800 border border-blue-300 uppercase tracking-wider keep-mustang-blue">
                               🐎 Mustang
                             </span>
                           )}

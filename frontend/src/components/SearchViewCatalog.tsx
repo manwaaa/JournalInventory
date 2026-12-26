@@ -688,8 +688,8 @@ export const SearchViewCatalog: React.FC<SearchViewCatalogProps> = ({
                 {activeClient && (
                   <span className={`px-2.5 py-0.5 rounded-full text-xs font-bold ${
                     activeClient.toLowerCase() === 'jaguar'
-                      ? 'bg-purple-100 text-purple-800 border border-purple-200'
-                      : 'bg-amber-100 text-amber-800 border border-amber-200'
+                      ? 'bg-green-100 text-green-800 border border-green-300'
+                      : 'bg-blue-100 text-blue-800 border border-blue-300 keep-mustang-blue'
                   }`}>
                     {activeClient.toLowerCase() === 'jaguar' ? '🐆 Jaguar' : '🐎 Mustang'}
                   </span>

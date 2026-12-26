@@ -6092,10 +6092,21 @@ app.get('/api/s3/explorer/tree', async (req, res) => {
     }
 
     const defaultLot = availableLots[0] || (isMustang ? 'JournalVerificationImages' : 'Lot-159J');
-    const requestedLot = req.query.lotNumber !== undefined && req.query.lotNumber !== '' ? String(req.query.lotNumber) : '';
-    const lotNumber = (requestedLot && (!isMustang || requestedLot !== 'JournalVerificationImages' || availableLots.includes('JournalVerificationImages')))
-      ? requestedLot
-      : defaultLot;
+    const requestedLot = req.query.lotNumber !== undefined && req.query.lotNumber !== '' ? String(req.query.lotNumber).trim() : '';
+    const normLotKey = (val) => String(val || '').trim().toLowerCase().replace(/^lot[\s_-]*/i, '').replace(/[^a-z0-9]/g, '');
+    let matchedLot = '';
+    if (requestedLot && (!isMustang || requestedLot !== 'JournalVerificationImages' || availableLots.includes('JournalVerificationImages'))) {
+      const exactMatch = availableLots.find(l => l.toLowerCase() === requestedLot.toLowerCase());
+      if (exactMatch) {
+        matchedLot = exactMatch;
+      } else {
+        const reqKey = normLotKey(requestedLot);
+        if (reqKey && reqKey !== 'unassigned' && reqKey !== 'unassignedlot') {
+          matchedLot = availableLots.find(l => normLotKey(l) === reqKey) || '';
+        }
+      }
+    }
+    const lotNumber = matchedLot || defaultLot;
     const prefix = isMustang
       ? (lotNumber && lotNumber !== 'JournalVerificationImages'
           ? `innoscanmussgp1/JournalVerificationImages/${lotNumber}/`
