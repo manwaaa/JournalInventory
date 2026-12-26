@@ -158,34 +158,36 @@ export function App() {
   const [verifyDetailsModal, setVerifyDetailsModal] = useState<VerifyJournalModalData | null>(null);
   const [isSavingVerifyModal, setIsSavingVerifyModal] = useState<boolean>(false);
 
-  // Station Role: 'box_level' (PC 1 & PC 2: Box A & Box B) | 'book_level' (PC 3-7: Shots 3-7) | 'all_in_one' (Full: Shots 1-7) | 'box_spine' (1, 2, 4)
+  // Station Role is strictly per-browser (localStorage) so all 7 PCs can share PC 1 simultaneously:
+  // PC 1 & PC 2 = 'box_level' (Box A & Box B) | PC 3-7 = 'book_level' (Shots 3-7) | 'all_in_one' | 'box_spine'
   const [stationRole, setStationRoleState] = useState<StationRole>(() => {
     const saved = localStorage.getItem('verification_station_role') as StationRole;
     if (saved === 'box_level' || saved === 'book_level' || saved === 'all_in_one' || saved === 'box_spine') return saved;
     return 'box_level';
   });
 
-  const syncStationRoleToBackend = (role: StationRole) => {
-    fetch('/api/sync/set-station', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ stationRole: role })
-    }).catch(() => {});
-  };
-
   const setStationRole = (role: StationRole) => {
     localStorage.setItem('verification_station_role', role);
     setStationRoleState(role);
-    syncStationRoleToBackend(role);
   };
 
-  useEffect(() => {
-    syncStationRoleToBackend(stationRole);
-  }, []);
+  // Per-browser Workstation ID so watermarks & metadata accurately stamp PC-1 ... PC-7 on a central host
+  const [browserStationName, setBrowserStationName] = useState<string>(() => {
+    return localStorage.getItem('verification_station_name') || '';
+  });
 
   const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null);
   const [systemConfig, setSystemConfig] = useState<SystemConfig | null>(null);
-  const [activeClient, setActiveClient] = useState<string>('Mustang');
+  // Active client (Mustang / Jaguar) is per-browser so switching on one PC never flips another PC's screen
+  const [activeClient, setActiveClientState] = useState<string>(() => {
+    const saved = localStorage.getItem('verification_active_client');
+    return saved && (saved.toLowerCase() === 'jaguar' || saved.toLowerCase() === 'mustang') ? saved : 'Mustang';
+  });
+  const setActiveClient = useCallback((client: string) => {
+    const clean = (client || '').toLowerCase() === 'jaguar' ? 'Jaguar' : 'Mustang';
+    localStorage.setItem('verification_active_client', clean);
+    setActiveClientState(clean);
+  }, []);
 
   // Sync global project theme (Mustang = Blue, Jaguar = Green) on <html>
   useEffect(() => {
@@ -482,7 +484,7 @@ export function App() {
           if (resStatus.ok) {
             const data = await resStatus.json();
             setSystemStatus(data);
-            if (data.activeClient) {
+            if (!localStorage.getItem('verification_active_client') && data.activeClient) {
               setActiveClient(data.activeClient);
             }
           }
@@ -490,7 +492,7 @@ export function App() {
             const cfg = await resConfig.json();
             setSystemConfig(cfg);
             applyConfigToCamera(cfg);
-            if (cfg.activeClient) {
+            if (!localStorage.getItem('verification_active_client') && cfg.activeClient) {
               setActiveClient(cfg.activeClient);
             }
           }
@@ -504,7 +506,7 @@ export function App() {
           if (resStatus.ok) {
             const data = await resStatus.json();
             setSystemStatus(data);
-            if (data.activeClient) {
+            if (!localStorage.getItem('verification_active_client') && data.activeClient) {
               setActiveClient(data.activeClient);
             }
             if (typeof data.manifestCount === 'number') {
@@ -525,46 +527,28 @@ export function App() {
     return task;
   }, [fetchBoxesList]);
 
-  // One-Click Client Profile Switcher
+  // Per-browser Client Profile Switcher (does not hijack other PCs' active project on central host)
   const handleSelectClient = async (client: string) => {
-    if (client === activeClient) return;
-    try {
-      const res = await fetchWithRetry('/api/system/client', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ client })
-      });
-      if (res.ok) {
-        const data = await res.json();
-        setActiveClient(data.activeClient || client);
-        if (data.config) {
-          setSystemConfig(data.config);
-        }
-        // Reset current capture state in UI to avoid cross-client data contamination
-        setActiveIsbn('');
-        setIsbnInput('');
-        setLotNumber('');
-        setBoxNumber('');
-        setActiveBoxSummary(null);
-        setShots({ 1: null, 2: null, 3: null, 4: null, 5: null, 6: null, 7: null });
-        setCurrentStep('SCAN_ISBN');
-        setMetadata(null);
-        setBookDetails(null);
-        setUndoHistory([]);
-        setToastAlert({
-          type: 'success',
-          message: `Switched to ${client} profile (${data.config?.storagePath || ''})`
-        });
-        await fetchStatus();
-        await fetchBoxesList(data.activeClient || client);
-      } else {
-        const err = await res.json();
-        setToastAlert({ type: 'error', message: err.error || 'Failed to switch client' });
-      }
-    } catch (err: any) {
-      console.error('Client switch error:', err);
-      setToastAlert({ type: 'error', message: err.message || 'Network error switching client' });
-    }
+    const clean = (client || '').toLowerCase() === 'jaguar' ? 'Jaguar' : 'Mustang';
+    if (clean === activeClient) return;
+    setActiveClient(clean);
+    // Reset current capture state in this browser to avoid cross-client data contamination
+    setActiveIsbn('');
+    setIsbnInput('');
+    setLotNumber('');
+    setBoxNumber('');
+    setActiveBoxSummary(null);
+    setShots({ 1: null, 2: null, 3: null, 4: null, 5: null, 6: null, 7: null });
+    setCurrentStep('SCAN_ISBN');
+    setMetadata(null);
+    setBookDetails(null);
+    setUndoHistory([]);
+    const profileStorage = systemConfig?.clientProfiles?.[clean]?.storagePath || `C:\\Journal_Proofs\\${clean}`;
+    setToastAlert({
+      type: 'success',
+      message: `Switched to ${clean} profile (${profileStorage})`
+    });
+    await fetchBoxesList(clean, true);
   };
 
 
@@ -689,9 +673,21 @@ export function App() {
           fetchBoxesList();
         } else if (msg.type === 'SHOT_SAVED') {
           if (msg.isbn && msg.isbn === activeIsbnRef.current && msg.shotNumber && msg.shotInfo) {
+            setShots(prev => {
+              const existing = prev[msg.shotNumber];
+              const isNewer = Boolean(msg.wasRetake) || !existing || (msg.shotInfo.savedAt && msg.shotInfo.savedAt !== existing.savedAt);
+              if (!isNewer) return prev;
+              return {
+                ...prev,
+                [msg.shotNumber]: msg.shotInfo
+              };
+            });
+          }
+        } else if (msg.type === 'SHOT_UNDO') {
+          if (msg.isbn && msg.isbn === activeIsbnRef.current && msg.shotNumber) {
             setShots(prev => ({
               ...prev,
-              [msg.shotNumber]: prev[msg.shotNumber] || msg.shotInfo
+              [msg.shotNumber]: msg.restoredShotInfo || null
             }));
           }
         } else if (msg.type === 'MANIFEST_UPDATED') {
@@ -700,10 +696,6 @@ export function App() {
           if (msg.isbn && msg.isbn === activeIsbnRef.current && msg.s3Upload) {
             setMetadata(prev => prev ? { ...prev, s3Upload: msg.s3Upload } : prev);
           }
-          fetchStatus();
-        } else if (msg.type === 'CLIENT_SWITCHED' && msg.activeClient) {
-          setActiveClient(msg.activeClient);
-          fetchBoxesList(msg.activeClient);
           fetchStatus();
         }
       } catch (e) {}
@@ -1286,6 +1278,8 @@ export function App() {
           shotNumber,
           imageBase64: base64Data,
           operatorName: currentUser?.username || 'Inventory Operator',
+          stationName: browserStationName || systemConfig?.watermarkStation || 'Station-01',
+          stationRole,
           bookDetails,
           blurScore,
           lotNumber,
@@ -1458,7 +1452,7 @@ export function App() {
     const watermarkConfig = systemConfig?.watermarkEnabled !== false ? {
       isbn: activeIsbn,
       username: currentUser?.username || '',
-      stationName: systemConfig?.watermarkStation || 'Station-01',
+      stationName: browserStationName || systemConfig?.watermarkStation || 'Station-01',
       shotLabel: `Shot ${shotNumber}: ${shotDef.label}`,
       date: now.toLocaleDateString(),
       time: now.toLocaleTimeString()
@@ -2137,9 +2131,9 @@ export function App() {
                       </span>
                       <span className="text-[10px] font-extrabold px-2.5 py-0.5 rounded-full border shadow-xs transition-all duration-300 bg-brand-50 dark:bg-brand-950/60 text-brand-800 dark:text-brand-300 border-brand-300 dark:border-brand-800 ring-2 ring-brand-500/10">
                         {stationRole === 'box_level'
-                          ? `📦 ${systemConfig?.stationName || 'Box Station'} (Box A & B: Shots 1-2)`
+                          ? `📦 ${browserStationName || systemConfig?.stationName || 'Box Station'} (Box A & B: Shots 1-2)`
                           : stationRole === 'book_level'
-                            ? `📖 ${systemConfig?.stationName || 'Book Station'} (Individual: Shots 3-7)`
+                            ? `📖 ${browserStationName || systemConfig?.stationName || 'Book Station'} (Individual: Shots 3-7)`
                             : stationRole === 'box_spine'
                               ? '📦🔖 Station: Box + Spine (1, 2, 4)'
                               : '⚡ Full Station (Box + Books)'}
@@ -2960,7 +2954,10 @@ export function App() {
       {/* Settings Modal */}
       <SettingsModal
         isOpen={settingsModalOpen}
-        onClose={() => setSettingsModalOpen(false)}
+        onClose={() => {
+          setSettingsModalOpen(false);
+          setBrowserStationName(localStorage.getItem('verification_station_name') || '');
+        }}
         config={systemConfig}
         devices={devices}
         activeResolution={resolution}

@@ -102,7 +102,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       fetch('/api/system/config')
         .then((res) => res.json())
         .then((data) => {
-          setConfig(data);
+          const localStation = localStorage.getItem('verification_station_name');
+          setConfig({
+            ...data,
+            watermarkStation: localStation || data.watermarkStation || 'Station-01'
+          });
           if (data.activeClient) {
             setSelectedClient(data.activeClient);
           }
@@ -189,6 +193,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         if (!basePeerIps.includes(pendingAddr)) {
           basePeerIps.push(pendingAddr);
         }
+      }
+
+      // Save this browser's Workstation ID locally so PC 1..7 keep independent watermark stamps on a central host
+      if (config.watermarkStation && config.watermarkStation.trim()) {
+        localStorage.setItem('verification_station_name', config.watermarkStation.trim());
       }
 
       const res = await fetch('/api/system/config', {

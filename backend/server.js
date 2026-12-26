@@ -8537,6 +8537,7 @@ app.post('/api/capture/save-shot', async (req, res) => {
       ? manifestMatchForShot.boxNumber
       : (validShotBox || (isSameSessionIsbn && canonicalizeBoxNumber(currentSession.boxNumber) ? currentSession.boxNumber : '') || '');
 
+    const callerStationName = (req.body.stationName && String(req.body.stationName).trim()) || config.watermarkStation || os.hostname();
     let metadata = readIsbnMetadata(cleanIsbn) || {
       identifier: cleanIsbn,
       isbn: baseIsbnOnly,
@@ -8548,7 +8549,7 @@ app.post('/api/capture/save-shot', async (req, res) => {
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       operator: operatorName || 'Inventory Operator',
-      station: config.watermarkStation || os.hostname(),
+      station: callerStationName,
       bookDetails: bookDetails || null,
       shots: {}
     };
@@ -8575,7 +8576,9 @@ app.post('/api/capture/save-shot', async (req, res) => {
       savedAt: new Date().toISOString(),
       type: shotDef.type,
       scope: shotDef.scope,
-      blurScore: blurScore !== undefined ? blurScore : null
+      blurScore: blurScore !== undefined ? blurScore : null,
+      operator: operatorName && String(operatorName).trim() ? String(operatorName).trim() : (metadata.operator || 'Inventory Operator'),
+      station: callerStationName
     };
 
     const totalShots = Object.keys(metadata.shots).length;
@@ -8622,7 +8625,7 @@ app.post('/api/capture/save-shot', async (req, res) => {
       const shotClient = (resolvedLot && !isUnassignedLot(resolvedLot))
         ? (isJaguarLot(resolvedLot, '', req.body.client) ? 'Jaguar' : 'Mustang')
         : (req.body.client || (isJaguarLot(resolvedLot) ? 'Jaguar' : 'Mustang'));
-      await saveBoxShotToFile(resolvedLot, resolvedBox, sNum, buffer, blurScore, shotClient, getLocalStationName(), boxSavedAt);
+      await saveBoxShotToFile(resolvedLot, resolvedBox, sNum, buffer, blurScore, shotClient, callerStationName, boxSavedAt);
     }
 
     const boxShotsData = (resolvedBox) ? getBoxShots(resolvedLot, resolvedBox) : null;
@@ -9165,7 +9168,7 @@ app.post('/api/capture/init-box', async (req, res) => {
 // Save Shot 1 (Box) or Shot 2 (Unbox) directly for a specific Box (Box Station: PC 1 & PC 2)
 app.post('/api/boxes/save-shot', async (req, res) => {
   try {
-    const { lotNumber, boxNumber, shotNumber, imageBase64, blurScore, client } = req.body;
+    const { lotNumber, boxNumber, shotNumber, imageBase64, blurScore, client, sourceStation: reqSourceStation } = req.body;
     const sNum = parseInt(shotNumber, 10);
     if (!boxNumber || !imageBase64 || (sNum !== 1 && sNum !== 2)) {
       return res.status(400).json({ error: 'Valid boxNumber, shotNumber (1 or 2), and base64 image required' });
@@ -9176,7 +9179,7 @@ app.post('/api/boxes/save-shot', async (req, res) => {
     const targetClient = (lotNumber && !isUnassignedLot(lotNumber))
       ? (isJaguarLot(lotNumber, '', client) ? 'Jaguar' : 'Mustang')
       : (client || (isJaguarLot(lotNumber) ? 'Jaguar' : 'Mustang'));
-    const sourceStation = getLocalStationName();
+    const sourceStation = (reqSourceStation && String(reqSourceStation).trim()) || getLocalStationName();
     const boxSavedAt = new Date().toISOString();
 
     const filename = await saveBoxShotToFile(lotNumber, boxNumber, sNum, buffer, blurScore, targetClient, sourceStation, boxSavedAt);
@@ -9450,13 +9453,15 @@ app.post('/api/boxes/undo-shot', async (req, res) => {
       return res.status(400).json({ error: 'Valid boxNumber and shotNumber (1 or 2) required' });
     }
 
-    // Protect PC 1 & PC 2 Box A/B shots: never let a book_level PC delete box-level captures on a Box Station
+    // Protect PC 1 & PC 2 Box A/B shots: never let a book_level station (PC 3-7) delete box-level captures
     const senderRole = typeof req.headers['x-peer-role'] === 'string' ? req.headers['x-peer-role'].trim() : '';
+    const callerRole = (req.body.stationRole && String(req.body.stationRole).trim()) || senderRole || config.stationRole;
     const isLocalBoxStation = config.stationRole === 'box_level' || config.stationRole === 'all_in_one' || config.stationRole === 'box_spine';
+    const isCallerBoxStation = callerRole === 'box_level' || callerRole === 'all_in_one' || callerRole === 'box_spine';
     if (req.body.isReplication && isLocalBoxStation && senderRole === 'book_level') {
       return res.json({ success: true, ignored: true, reason: 'Protected Box A/B shots on Box Station' });
     }
-    if (!req.body.isReplication && !isLocalBoxStation) {
+    if (!req.body.isReplication && !isCallerBoxStation) {
       return res.status(403).json({ error: 'Only Box Stations (PC 1 / PC 2) can delete Box A/B shots.' });
     }
 
