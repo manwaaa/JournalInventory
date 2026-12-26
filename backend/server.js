@@ -820,11 +820,14 @@ function getManifestResponseBuffers() {
   if (!cachedManifestJsonBuf) {
     const jsonStr = JSON.stringify(manifestData);
     cachedManifestJsonBuf = Buffer.from(jsonStr, 'utf8');
-    try {
-      cachedManifestGzipBuf = zlib.gzipSync(cachedManifestJsonBuf, { level: 4 });
-    } catch (e) {
-      cachedManifestGzipBuf = null;
-    }
+    // Compress asynchronously so large manifests never freeze the event loop
+    const targetBuf = cachedManifestJsonBuf;
+    const targetVersion = manifestVersion;
+    zlib.gzip(targetBuf, { level: 4 }, (err, compressed) => {
+      if (!err && compressed && targetVersion === manifestVersion && cachedManifestJsonBuf === targetBuf) {
+        cachedManifestGzipBuf = compressed;
+      }
+    });
   }
   return { jsonBuf: cachedManifestJsonBuf, gzipBuf: cachedManifestGzipBuf };
 }
@@ -872,12 +875,94 @@ if (fs.existsSync(MANIFEST_FILE)) {
   }
 }
 
+let manifestWriteChain = Promise.resolve();
+let manifestSaveSeq = 0;
+
 function saveManifest() {
   rebuildManifestIndex();
   const { jsonBuf } = getManifestResponseBuffers();
-  fs.writeFile(MANIFEST_FILE, jsonBuf).catch(err => {
-    console.error('Failed to save manifest.json:', err);
+  const seq = ++manifestSaveSeq;
+  manifestWriteChain = manifestWriteChain.then(async () => {
+    // Skip superseded snapshots so an older write can never overwrite a newer manifest
+    if (seq !== manifestSaveSeq) return;
+    const tmpFile = `${MANIFEST_FILE}.tmp_${Date.now()}_${seq}`;
+    try {
+      await fs.promises.writeFile(tmpFile, jsonBuf);
+      await fs.move(tmpFile, MANIFEST_FILE, { overwrite: true });
+    } catch (err) {
+      await fs.remove(tmpFile).catch(() => {});
+      console.error('Failed to save manifest.json:', err);
+    }
   });
+}
+
+function getManifestVersionPayload() {
+  return {
+    totalCount: manifestData.totalCount || (Array.isArray(manifestData.items) ? manifestData.items.length : 0),
+    manifestCount: Array.isArray(manifestData.manifests) ? manifestData.manifests.length : 0,
+    lastUpdated: manifestData.lastUpdated || null,
+    filename: manifestData.filename || null,
+    stationRole: config.stationRole || 'box_level',
+    stationName: getLocalStationName()
+  };
+}
+
+function applyManifestSnapshot(incoming, options = {}) {
+  const { allowEmpty = false, sourceStation = '' } = options;
+  if (!incoming || !Array.isArray(incoming.items)) return false;
+  if (!allowEmpty && incoming.items.length === 0) return false;
+
+  const normalized = {
+    items: incoming.items,
+    manifests: Array.isArray(incoming.manifests) ? incoming.manifests : [],
+    totalCount: incoming.items.length,
+    processableCount: incoming.items.filter(i => i.isProcessable).length,
+    nonProcessableCount: 0,
+    lastUpdated: incoming.lastUpdated || new Date().toISOString(),
+    filename: incoming.filename || null
+  };
+  normalized.nonProcessableCount = normalized.totalCount - normalized.processableCount;
+
+  for (const item of normalized.items) {
+    const correctClient = isJaguarLot(item.lotNumber, item.project, item.client) ? 'Jaguar' : 'Mustang';
+    item.client = correctClient;
+  }
+  if (normalized.items.length > 0 && normalized.manifests.length === 0) {
+    rebuildManifestHistory(normalized);
+  }
+
+  manifestData = normalized;
+  saveManifest();
+  broadcastSession('MANIFEST_UPDATED', {
+    totalCount: manifestData.totalCount,
+    lastUpdated: manifestData.lastUpdated,
+    filename: manifestData.filename,
+    sourceStation
+  });
+  setImmediate(() => {
+    selfHealAllMetadataWithManifest(true).catch(() => {});
+  });
+  return true;
+}
+
+async function writeBufferAtomically(filePath, buffer) {
+  await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.tmp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  await fs.promises.writeFile(tmpPath, buffer);
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      await fs.move(tmpPath, filePath, { overwrite: true });
+      return true;
+    } catch (moveErr) {
+      if ((moveErr.code === 'EBUSY' || moveErr.code === 'EPERM') && attempt < 3) {
+        await new Promise(r => setTimeout(r, 150 * (attempt + 1)));
+        continue;
+      }
+      await fs.remove(tmpPath).catch(() => {});
+      throw moveErr;
+    }
+  }
+  return false;
 }
 
 function getManifestItemsForBox(lotNumber, boxNumber) {
@@ -1566,15 +1651,15 @@ function getAllTargetPeers() {
   return Array.from(peers);
 }
 
-// Smart Box Source peers: prioritize PC 1 & PC 2 (box_level / all_in_one / box_spine),
-// then manual/unknown-role peers, and keep book_level peers (PC 3-7) as last-resort fallback
-// so every PC can still receive Box A & Box B even if a Box PC is busy/offline or misconfigured.
-function getBoxSourcePeers() {
+// Primary Box Source peers: PC 1 & PC 2 (box_level / all_in_one / box_spine), manual peers, and unknown-role peers.
+function getPrimaryBoxSourcePeers() {
   if (!config.peerSyncEnabled) return [];
   const manualSet = new Set(getManualPeerAddrs());
-  const candidates = getAllTargetPeers();
-
-  // Sort confirmed box_level stations first, then box-capable, manual, unknown-role, and book_level last
+  const candidates = getAllTargetPeers().filter(addr => {
+    const entry = peerRegistry.get(addr);
+    if (!entry) return true;
+    return entry.stationRole !== 'book_level' || manualSet.has(addr);
+  });
   candidates.sort((a, b) => {
     const ea = peerRegistry.get(a);
     const eb = peerRegistry.get(b);
@@ -1582,13 +1667,25 @@ function getBoxSourcePeers() {
       if (e?.stationRole === 'box_level') return 0;
       if (e?.stationRole === 'all_in_one' || e?.stationRole === 'box_spine') return 1;
       if (manualSet.has(addr)) return 2;
-      if (!e?.stationRole) return 3;
-      return 4; // book_level fallback (relay if it already cached Box A/B)
+      return 3;
     };
     return score(ea, a) - score(eb, b);
   });
-
   return candidates;
+}
+
+// Relay fallback peers: book_level stations (PC 3-7) queried only when primary Box PCs are unavailable/missing a shot.
+function getFallbackRelayPeers() {
+  if (!config.peerSyncEnabled) return [];
+  const primarySet = new Set(getPrimaryBoxSourcePeers());
+  return getAllTargetPeers().filter(addr => !primarySet.has(addr));
+}
+
+// Smart Box Source peers: primary Box PCs first, then book_level peers as last-resort fallback
+// so every PC can still receive Box A & Box B even if a Box PC is busy/offline or misconfigured.
+function getBoxSourcePeers() {
+  if (!config.peerSyncEnabled) return [];
+  return [...getPrimaryBoxSourcePeers(), ...getFallbackRelayPeers()];
 }
 
 function getDetailedPeerList() {
@@ -1686,6 +1783,11 @@ function setupPeerDiscovery() {
                 peerPort,
                 stationName: data.stationName || data.host || '',
                 stationRole: data.stationRole || ''
+              });
+              // Immediately pull manifest & box shots when a new peer comes online
+              setImmediate(() => {
+                syncManifestFromPeers().catch(() => {});
+                syncAllBoxShotsFromPeer().catch(() => {});
               });
             }
 
@@ -2367,8 +2469,7 @@ async function fetchMissingProofToLocal(dir, filename) {
               if (parsedBox) baseStorage = getPreferredClientStorageForLot(parsedBox.lotNumber);
             }
             const localFilePath = path.join(baseStorage, dir, filename);
-            await fs.promises.mkdir(path.dirname(localFilePath), { recursive: true });
-            await fs.promises.writeFile(localFilePath, buffer);
+            await writeBufferAtomically(localFilePath, buffer);
             if (isBox) invalidateBoxesDiskCache();
             return { filePath: localFilePath, buffer, contentType: peerRes.headers.get('content-type') || 'image/jpeg' };
           }
@@ -2674,6 +2775,10 @@ app.get('/api/manifest/summary', (req, res) => {
   res.json(getManifestSummaryPayload());
 });
 
+app.get('/api/manifest/version', (req, res) => {
+  res.json(getManifestVersionPayload());
+});
+
 app.get('/api/manifest', (req, res) => {
   const { jsonBuf, gzipBuf } = getManifestResponseBuffers();
   const acceptEncoding = String(req.headers['accept-encoding'] || '');
@@ -2905,17 +3010,7 @@ app.post('/api/manifest/import', async (req, res) => {
     setImmediate(() => {
       selfHealAllMetadataWithManifest(true).catch(() => {});
       if (!req.body.isReplication) {
-        const peers = getAllTargetPeers();
-        Promise.allSettled(
-          peers.map(peerAddr =>
-            fetch(`http://${peerAddr}/api/manifest/import`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json', ...getLocalHeadersForPeer() },
-              body: JSON.stringify({ items, filename, replaceAll, isReplication: true }),
-              signal: AbortSignal.timeout(8000)
-            }).catch(() => {})
-          )
-        ).catch(() => {});
+        replicateManifestToPeers({ allowEmpty: false }).catch(() => {});
       }
     });
 
@@ -3013,6 +3108,11 @@ app.delete('/api/manifest/:id?', (req, res) => {
       totalCount: manifestData.totalCount,
       lastUpdated: manifestData.lastUpdated
     });
+    if (!req.body?.isReplication && config.peerSyncEnabled && config.stationRole !== 'book_level') {
+      setImmediate(() => {
+        replicateManifestToPeers({ allowEmpty: true }).catch(() => {});
+      });
+    }
     return res.json({ success: true, message: `Manifest '${targetId}' removed`, manifestData });
   }
 
@@ -3022,11 +3122,16 @@ app.delete('/api/manifest/:id?', (req, res) => {
     totalCount: 0,
     processableCount: 0,
     nonProcessableCount: 0,
-    lastUpdated: null,
+    lastUpdated: new Date().toISOString(),
     filename: null
   };
   saveManifest();
-  broadcastSession('MANIFEST_UPDATED', { totalCount: 0, lastUpdated: null });
+  broadcastSession('MANIFEST_UPDATED', { totalCount: 0, lastUpdated: manifestData.lastUpdated });
+  if (!req.body?.isReplication && config.peerSyncEnabled && config.stationRole !== 'book_level') {
+    setImmediate(() => {
+      replicateManifestToPeers({ allowEmpty: true }).catch(() => {});
+    });
+  }
   res.json({ success: true, message: 'All manifests cleared', manifestData });
 });
 
@@ -7114,8 +7219,10 @@ async function saveBoxShotToFile(lotNumber, boxNumber, shotNumber, buffer, blurS
   const key = getBoxKey(lotNumber, boxNumber);
   if (!key) return null;
 
-  const isJag = client ? /jaguar/i.test(client) : isJaguarLot(lotNumber, '', client);
-  const targetClient = isJag ? 'Jaguar' : (client || (config.activeClient || 'Mustang'));
+  // Authoritative lot check: if lotNumber is explicitly assigned, never let a wrong activeClient misfile Box A/B
+  const hasAssignedLot = Boolean(lotNumber && !isUnassignedLot(lotNumber));
+  const isJag = hasAssignedLot ? isJaguarLot(lotNumber, '', client) : (client ? /jaguar/i.test(client) : isJaguarLot(lotNumber, '', client));
+  const targetClient = isJag ? 'Jaguar' : (hasAssignedLot ? 'Mustang' : (client || (config.activeClient || 'Mustang')));
   const clientStorage = config.clientProfiles?.[targetClient]?.storagePath || config.storagePath;
 
   const primaryBoxDir = path.join(clientStorage, '_boxes', key);
@@ -7192,26 +7299,17 @@ async function saveBoxShotToFile(lotNumber, boxNumber, shotNumber, buffer, blurS
   };
   await fs.writeJson(metaPath, meta, { spaces: 2 });
 
-  // Clean up any stale cross-client mirror copy if config.storagePath differs from clientStorage
-  if (config.storagePath && path.normalize(config.storagePath).toLowerCase() !== path.normalize(clientStorage).toLowerCase()) {
-    try {
-      const staleMirrorFile = path.join(config.storagePath, '_boxes', key, filename);
-      if (fs.existsSync(staleMirrorFile)) {
-        await fs.remove(staleMirrorFile).catch(() => {});
-      }
-    } catch (e) {}
-  }
-
   updateBoxInDiskCache(lotNumber, boxNumber, primaryBoxDir);
   return filename;
 }
 
-// Fast single-box parallel peer pull across all Box Source PCs (e.g. PC 1 & PC 2) with per-peer circuit breaker
+// Fast single-box parallel peer pull across Box Source PCs (PC 1 & PC 2) first, then relay fallback peers
 async function pullSingleBoxShotsFromPeer(lotNumber, boxNumber) {
   if (!config.peerSyncEnabled) return false;
   if (!boxNumber || !canonicalizeBoxNumber(boxNumber)) return false;
-  const targetPeers = getBoxSourcePeers().filter(addr => isPeerAvailable(addr));
-  if (targetPeers.length === 0) return false;
+  const primaryPeers = getPrimaryBoxSourcePeers().filter(addr => isPeerAvailable(addr));
+  const fallbackPeers = getFallbackRelayPeers().filter(addr => isPeerAvailable(addr));
+  if (primaryPeers.length === 0 && fallbackPeers.length === 0) return false;
 
   const peerBoxKey = getBoxKey(lotNumber, boxNumber);
   if (!peerBoxKey) return false;
@@ -7221,94 +7319,109 @@ async function pullSingleBoxShotsFromPeer(lotNumber, boxNumber) {
   const targetStorage = config.clientProfiles?.[targetClient]?.storagePath || config.storagePath;
   const destBoxDir = path.join(targetStorage, '_boxes', peerBoxKey);
 
-  // Query all Box Source PCs (PC 1, PC 2, etc.) in parallel so whichever PC photographed this box responds immediately
-  const results = await Promise.allSettled(
-    targetPeers.map(async (peerAddr) => {
-      try {
-        const peerApiUrl = `http://${peerAddr}/api/sync/get-box-shots?lotNumber=${encodeURIComponent(lotNumber || '')}&boxNumber=${encodeURIComponent(boxNumber || '')}&client=${encodeURIComponent(targetClient)}`;
-        const apiRes = await fetch(peerApiUrl, {
-          headers: getLocalHeadersForPeer(),
-          signal: AbortSignal.timeout(2500)
-        }).catch(() => null);
+  const queryPeerList = async (peerList) => {
+    if (peerList.length === 0) return false;
+    const results = await Promise.allSettled(
+      peerList.map(async (peerAddr) => {
+        try {
+          const peerApiUrl = `http://${peerAddr}/api/sync/get-box-shots?lotNumber=${encodeURIComponent(lotNumber || '')}&boxNumber=${encodeURIComponent(boxNumber || '')}&client=${encodeURIComponent(targetClient)}`;
+          const apiRes = await fetch(peerApiUrl, {
+            headers: getLocalHeadersForPeer(),
+            signal: AbortSignal.timeout(2500)
+          }).catch(() => null);
 
-        if (!apiRes) {
-          markPeerFailure(peerAddr);
+          if (!apiRes) {
+            markPeerFailure(peerAddr);
+            return false;
+          }
+          markPeerSuccess(peerAddr);
+          if (!apiRes.ok) return false;
+
+          const apiData = await apiRes.json().catch(() => null);
+          if (!apiData?.boxShots) return false;
+
+          const want1 = Boolean(
+            apiData.boxShots.hasBoxShot &&
+            apiData.boxShots.boxShotUrl &&
+            doesBoxUrlMatchLotAndBox(apiData.boxShots.boxShotUrl, lotNumber, boxNumber, { allowBothUnassigned: true }) &&
+            !isValidImageFile(path.join(destBoxDir, 'shot_1_box_a.jpg'))
+          );
+          const want2 = Boolean(
+            apiData.boxShots.hasUnboxShot &&
+            apiData.boxShots.unboxShotUrl &&
+            doesBoxUrlMatchLotAndBox(apiData.boxShots.unboxShotUrl, lotNumber, boxNumber, { allowBothUnassigned: true }) &&
+            !isValidImageFile(path.join(destBoxDir, 'shot_2_box_b.jpg'))
+          );
+
+          const [pulled1, pulled2] = await Promise.all([
+            want1 ? (async () => {
+              const imgRes = await fetch(`http://${peerAddr}${apiData.boxShots.boxShotUrl}`, {
+                headers: getLocalHeadersForPeer(),
+                signal: AbortSignal.timeout(4000)
+              }).catch(() => null);
+              if (imgRes && imgRes.ok) {
+                const buf = Buffer.from(await imgRes.arrayBuffer());
+                if (buf.length > 1024) {
+                  await writeBufferAtomically(path.join(destBoxDir, 'shot_1_box_a.jpg'), buf);
+                  return true;
+                }
+              }
+              return false;
+            })() : Promise.resolve(false),
+            want2 ? (async () => {
+              const imgRes2 = await fetch(`http://${peerAddr}${apiData.boxShots.unboxShotUrl}`, {
+                headers: getLocalHeadersForPeer(),
+                signal: AbortSignal.timeout(4000)
+              }).catch(() => null);
+              if (imgRes2 && imgRes2.ok) {
+                const buf2 = Buffer.from(await imgRes2.arrayBuffer());
+                if (buf2.length > 1024) {
+                  await writeBufferAtomically(path.join(destBoxDir, 'shot_2_box_b.jpg'), buf2);
+                  return true;
+                }
+              }
+              return false;
+            })() : Promise.resolve(false)
+          ]);
+          const pulledAny = pulled1 || pulled2;
+
+          if (pulledAny) {
+            const peerEntry = peerRegistry.get(peerAddr);
+            const metaPath = path.join(destBoxDir, 'box_meta.json');
+            let existingMeta = {};
+            try {
+              if (fs.existsSync(metaPath)) existingMeta = await fs.readJson(metaPath);
+            } catch (e) {}
+            const mergedShots = { ...(existingMeta?.shots || {}), ...(apiData.boxShots.boxMeta?.shots || {}) };
+            const mergedBoxMeta = {
+              ...existingMeta,
+              ...(apiData.boxShots.boxMeta || {}),
+              lotNumber: isUnassignedLot(lotNumber) ? 'Unassigned' : String(lotNumber).trim(),
+              boxNumber: String(boxNumber),
+              sourceStation: apiData.boxShots.boxMeta?.sourceStation || existingMeta?.sourceStation || peerEntry?.stationName || peerAddr.split(':')[0],
+              shots: mergedShots
+            };
+            try {
+              await fs.writeJson(metaPath, mergedBoxMeta, { spaces: 2 });
+            } catch (e) {}
+            return true;
+          }
+          return false;
+        } catch (e) {
           return false;
         }
-        markPeerSuccess(peerAddr);
-        if (!apiRes.ok) return false;
+      })
+    );
+    return results.some(r => r.status === 'fulfilled' && r.value === true);
+  };
 
-        const apiData = await apiRes.json().catch(() => null);
-        if (!apiData?.boxShots) return false;
+  let anyPulled = await queryPeerList(primaryPeers);
+  const stillMissing = !isValidImageFile(path.join(destBoxDir, 'shot_1_box_a.jpg')) || !isValidImageFile(path.join(destBoxDir, 'shot_2_box_b.jpg'));
+  if (stillMissing && fallbackPeers.length > 0) {
+    const fallbackPulled = await queryPeerList(fallbackPeers);
+    anyPulled = anyPulled || fallbackPulled;
+  }
 
-        const want1 = Boolean(
-          apiData.boxShots.hasBoxShot &&
-          apiData.boxShots.boxShotUrl &&
-          doesBoxUrlMatchLotAndBox(apiData.boxShots.boxShotUrl, lotNumber, boxNumber, { allowBothUnassigned: true }) &&
-          !isValidImageFile(path.join(destBoxDir, 'shot_1_box_a.jpg'))
-        );
-        const want2 = Boolean(
-          apiData.boxShots.hasUnboxShot &&
-          apiData.boxShots.unboxShotUrl &&
-          doesBoxUrlMatchLotAndBox(apiData.boxShots.unboxShotUrl, lotNumber, boxNumber, { allowBothUnassigned: true }) &&
-          !isValidImageFile(path.join(destBoxDir, 'shot_2_box_b.jpg'))
-        );
-
-        const [pulled1, pulled2] = await Promise.all([
-          want1 ? (async () => {
-            const imgRes = await fetch(`http://${peerAddr}${apiData.boxShots.boxShotUrl}`, {
-              headers: getLocalHeadersForPeer(),
-              signal: AbortSignal.timeout(2500)
-            }).catch(() => null);
-            if (imgRes && imgRes.ok) {
-              const buf = Buffer.from(await imgRes.arrayBuffer());
-              if (buf.length > 1024) {
-                await fs.promises.mkdir(destBoxDir, { recursive: true });
-                await fs.promises.writeFile(path.join(destBoxDir, 'shot_1_box_a.jpg'), buf);
-                return true;
-              }
-            }
-            return false;
-          })() : Promise.resolve(false),
-          want2 ? (async () => {
-            const imgRes2 = await fetch(`http://${peerAddr}${apiData.boxShots.unboxShotUrl}`, {
-              headers: getLocalHeadersForPeer(),
-              signal: AbortSignal.timeout(2500)
-            }).catch(() => null);
-            if (imgRes2 && imgRes2.ok) {
-              const buf2 = Buffer.from(await imgRes2.arrayBuffer());
-              if (buf2.length > 1024) {
-                await fs.promises.mkdir(destBoxDir, { recursive: true });
-                await fs.promises.writeFile(path.join(destBoxDir, 'shot_2_box_b.jpg'), buf2);
-                return true;
-              }
-            }
-            return false;
-          })() : Promise.resolve(false)
-        ]);
-        const pulledAny = pulled1 || pulled2;
-
-        if (pulledAny) {
-          const peerEntry = peerRegistry.get(peerAddr);
-          const mergedBoxMeta = {
-            ...(apiData.boxShots.boxMeta || {}),
-            lotNumber: isUnassignedLot(lotNumber) ? 'Unassigned' : String(lotNumber).trim(),
-            boxNumber: String(boxNumber),
-            sourceStation: apiData.boxShots.boxMeta?.sourceStation || peerEntry?.stationName || peerAddr.split(':')[0]
-          };
-          try {
-            await fs.writeJson(path.join(destBoxDir, 'box_meta.json'), mergedBoxMeta, { spaces: 2 });
-          } catch (e) {}
-          return true;
-        }
-        return false;
-      } catch (e) {
-        return false;
-      }
-    })
-  );
-
-  const anyPulled = results.some(r => r.status === 'fulfilled' && r.value === true);
   if (anyPulled) {
     updateBoxInDiskCache(lotNumber, boxNumber, destBoxDir);
     return true;
@@ -8427,7 +8540,9 @@ app.post('/api/capture/save-shot', async (req, res) => {
     // If Shot 1 (Box) or Shot 2 (Unbox), save to box-level storage immediately before broadcasting
     const boxSavedAt = newShotInfo.savedAt;
     if ((sNum === 1 || sNum === 2) && resolvedBox) {
-      const shotClient = req.body.client || (isJaguarLot(resolvedLot) ? 'Jaguar' : 'Mustang');
+      const shotClient = (resolvedLot && !isUnassignedLot(resolvedLot))
+        ? (isJaguarLot(resolvedLot, '', req.body.client) ? 'Jaguar' : 'Mustang')
+        : (req.body.client || (isJaguarLot(resolvedLot) ? 'Jaguar' : 'Mustang'));
       await saveBoxShotToFile(resolvedLot, resolvedBox, sNum, buffer, blurScore, shotClient, getLocalStationName(), boxSavedAt);
     }
 
@@ -8476,7 +8591,9 @@ app.post('/api/capture/save-shot', async (req, res) => {
       });
 
       if (resolvedBox) {
-        const reqClientForBox = req.body.client || (isJaguarLot(resolvedLot) ? 'Jaguar' : 'Mustang');
+        const reqClientForBox = (resolvedLot && !isUnassignedLot(resolvedLot))
+          ? (isJaguarLot(resolvedLot, '', req.body.client) ? 'Jaguar' : 'Mustang')
+          : (req.body.client || (isJaguarLot(resolvedLot) ? 'Jaguar' : 'Mustang'));
         const isRep = Boolean(req.body.isReplication);
         setImmediate(async () => {
           try {
@@ -8977,7 +9094,9 @@ app.post('/api/boxes/save-shot', async (req, res) => {
 
     const cleanBase64 = imageBase64.replace(/^data:image\/\w+;base64,/, '');
     const buffer = Buffer.from(cleanBase64, 'base64');
-    const targetClient = client || (isJaguarLot(lotNumber) ? 'Jaguar' : 'Mustang');
+    const targetClient = (lotNumber && !isUnassignedLot(lotNumber))
+      ? (isJaguarLot(lotNumber, '', client) ? 'Jaguar' : 'Mustang')
+      : (client || (isJaguarLot(lotNumber) ? 'Jaguar' : 'Mustang'));
     const sourceStation = getLocalStationName();
     const boxSavedAt = new Date().toISOString();
 
@@ -9031,188 +9150,210 @@ app.post('/api/boxes/save-shot', async (req, res) => {
   }
 });
 
-// Synchronize all available box shots from Box Source PCs (e.g. PC 1 & PC 2) into local storage in parallel
+// Synchronize all available box shots from Box Source PCs (PC 1 & PC 2) first; fall back to relay peers only if no Box PC responded
 let isSyncingFromPeer = false;
 async function syncAllBoxShotsFromPeer() {
   if (!config.peerSyncEnabled) return 0;
-  const peers = getBoxSourcePeers().filter(addr => isPeerAvailable(addr));
-  if (peers.length === 0) return 0;
+  const primaryPeers = getPrimaryBoxSourcePeers().filter(addr => isPeerAvailable(addr));
+  const fallbackPeers = getFallbackRelayPeers().filter(addr => isPeerAvailable(addr));
+  if (primaryPeers.length === 0 && fallbackPeers.length === 0) return 0;
   if (isSyncingFromPeer) return 0;
   isSyncingFromPeer = true;
 
   let totalSyncedCount = 0;
+  const isLocalBoxStation = config.stationRole === 'box_level' || config.stationRole === 'all_in_one' || config.stationRole === 'box_spine';
   try {
     const localDiskIdx = await getCachedDiskBoxesIndexAsync();
-    const peerResults = await Promise.allSettled(
-      peers.map(async (peerAddr) => {
-        try {
-          const peerUrl = `http://${peerAddr}/api/boxes/list?all=true&boxesOnly=true`;
-          const res = await fetch(peerUrl, {
-            headers: getLocalHeadersForPeer(),
-            signal: AbortSignal.timeout(8000)
-          }).catch(() => null);
-          if (!res) {
-            markPeerFailure(peerAddr);
-            return 0;
+
+    const syncFromPeerList = async (peerList) => {
+      if (peerList.length === 0) return { responded: 0, synced: 0 };
+      let responded = 0;
+      let synced = 0;
+      const peerResults = await Promise.allSettled(
+        peerList.map(async (peerAddr) => {
+          try {
+            const peerUrl = `http://${peerAddr}/api/boxes/list?all=true&boxesOnly=true`;
+            const res = await fetch(peerUrl, {
+              headers: getLocalHeadersForPeer(),
+              signal: AbortSignal.timeout(8000)
+            }).catch(() => null);
+            if (!res) {
+              markPeerFailure(peerAddr);
+              return { ok: false, count: 0 };
+            }
+            markPeerSuccess(peerAddr);
+            if (!res.ok) return { ok: false, count: 0 };
+
+            const data = await res.json().catch(() => null);
+            const peerBoxes = (data?.boxes || []).filter(b => b.hasBoxShot || b.hasUnboxShot);
+            if (peerBoxes.length === 0) return { ok: true, count: 0 };
+
+            const peerEntry = peerRegistry.get(peerAddr);
+            const isPeerBoxStation = peerEntry?.stationRole !== 'book_level';
+            // Box Stations (PC 1 & PC 2) never allow a book_level relay peer to overwrite existing local captures
+            const allowOverwriteNewer = !isLocalBoxStation || isPeerBoxStation;
+            let syncedCount = 0;
+            let processedIdx = 0;
+            for (const b of peerBoxes) {
+              processedIdx++;
+              if (processedIdx % 50 === 0) {
+                await new Promise(r => setImmediate(r));
+              }
+              if (!b.boxNumber || !canonicalizeBoxNumber(b.boxNumber)) continue;
+              const canonicalKey = getBoxKey(b.lotNumber, b.boxNumber);
+              if (!canonicalKey) continue;
+
+              // Fast 0-disk-I/O check against in-memory local box index
+              const localRec = localDiskIdx.byExactKey.get(canonicalKey);
+              const localShots = localRec?.boxShots || null;
+              const localMeta = localShots?.boxMeta || null;
+
+              const peerSavedAt1 = b.boxMeta?.shots?.[1]?.savedAt;
+              const localSavedAt1 = localMeta?.shots?.[1]?.savedAt;
+              const isNewer1 = Boolean(
+                allowOverwriteNewer &&
+                parseTimestampMs(peerSavedAt1) > 0 &&
+                parseTimestampMs(localSavedAt1) > 0 &&
+                parseTimestampMs(peerSavedAt1) > parseTimestampMs(localSavedAt1) + 1000
+              );
+              const needShot1 = Boolean(
+                b.hasBoxShot &&
+                b.boxShotUrl &&
+                doesBoxUrlMatchLotAndBox(b.boxShotUrl, b.lotNumber, b.boxNumber, { allowBothUnassigned: true }) &&
+                (!localShots?.hasBoxShot || isNewer1)
+              );
+
+              const peerSavedAt2 = b.boxMeta?.shots?.[2]?.savedAt;
+              const localSavedAt2 = localMeta?.shots?.[2]?.savedAt;
+              const isNewer2 = Boolean(
+                allowOverwriteNewer &&
+                parseTimestampMs(peerSavedAt2) > 0 &&
+                parseTimestampMs(localSavedAt2) > 0 &&
+                parseTimestampMs(peerSavedAt2) > parseTimestampMs(localSavedAt2) + 1000
+              );
+              const needShot2 = Boolean(
+                b.hasUnboxShot &&
+                b.unboxShotUrl &&
+                doesBoxUrlMatchLotAndBox(b.unboxShotUrl, b.lotNumber, b.boxNumber, { allowBothUnassigned: true }) &&
+                (!localShots?.hasUnboxShot || isNewer2)
+              );
+
+              if (!needShot1 && !needShot2) continue;
+
+              const isJag = isJaguarLot(b.lotNumber);
+              const targetClient = isJag ? 'Jaguar' : 'Mustang';
+              const targetStorage = config.clientProfiles?.[targetClient]?.storagePath || config.storagePath;
+              const boxDir = path.join(targetStorage, '_boxes', canonicalKey);
+              const metaPath = path.join(boxDir, 'box_meta.json');
+
+              let boxUpdated = false;
+              let updatedShot1Meta = null;
+              let updatedShot2Meta = null;
+
+              if (needShot1) {
+                const shot1Target = path.join(boxDir, 'shot_1_box_a.jpg');
+                const s1Res = await fetch(`http://${peerAddr}${b.boxShotUrl}`, {
+                  headers: getLocalHeadersForPeer(),
+                  signal: AbortSignal.timeout(6000)
+                }).catch(() => null);
+                if (s1Res && s1Res.ok) {
+                  const bBuf1 = Buffer.from(await s1Res.arrayBuffer());
+                  if (bBuf1.length > 1024) {
+                    await writeBufferAtomically(shot1Target, bBuf1);
+                    updatedShot1Meta = b.boxMeta?.shots?.[1] || {
+                      filename: 'shot_1_box_a.jpg',
+                      savedAt: peerSavedAt1 || new Date().toISOString(),
+                      type: 'Box A',
+                      sourceStation: b.boxMeta?.sourceStation || peerEntry?.stationName || peerAddr.split(':')[0]
+                    };
+                    syncedCount++;
+                    boxUpdated = true;
+                  }
+                }
+              }
+
+              if (needShot2) {
+                const shot2Target = path.join(boxDir, 'shot_2_box_b.jpg');
+                const s2Res = await fetch(`http://${peerAddr}${b.unboxShotUrl}`, {
+                  headers: getLocalHeadersForPeer(),
+                  signal: AbortSignal.timeout(6000)
+                }).catch(() => null);
+                if (s2Res && s2Res.ok) {
+                  const bBuf2 = Buffer.from(await s2Res.arrayBuffer());
+                  if (bBuf2.length > 1024) {
+                    await writeBufferAtomically(shot2Target, bBuf2);
+                    updatedShot2Meta = b.boxMeta?.shots?.[2] || {
+                      filename: 'shot_2_box_b.jpg',
+                      savedAt: peerSavedAt2 || new Date().toISOString(),
+                      type: 'Box B',
+                      sourceStation: b.boxMeta?.sourceStation || peerEntry?.stationName || peerAddr.split(':')[0]
+                    };
+                    syncedCount++;
+                    boxUpdated = true;
+                  }
+                }
+              }
+
+              // If local box shots were updated, update box_meta.json, notify UI, and propagate to local journals in this exact (Lot, Box)
+              if (boxUpdated) {
+                const mergedShots = { ...(localMeta?.shots || {}), ...(b.boxMeta?.shots || {}) };
+                if (updatedShot1Meta) mergedShots[1] = updatedShot1Meta;
+                if (updatedShot2Meta) mergedShots[2] = updatedShot2Meta;
+                const mergedMeta = {
+                  ...(localMeta || {}),
+                  ...(b.boxMeta || {}),
+                  lotNumber: isUnassignedLot(b.lotNumber) ? 'Unassigned' : String(b.lotNumber).trim(),
+                  boxNumber: String(b.boxNumber),
+                  sourceStation: b.boxMeta?.sourceStation || peerEntry?.stationName || peerAddr.split(':')[0],
+                  shots: mergedShots
+                };
+                try { await fs.writeJson(metaPath, mergedMeta, { spaces: 2 }); } catch (e) {}
+                updateBoxInDiskCache(b.lotNumber, b.boxNumber, boxDir);
+                const matchingItems = getManifestItemsForBox(b.lotNumber, b.boxNumber);
+                for (const item of matchingItems) {
+                  const itemClean = sanitizeIsbn(item.isbn);
+                  const itemFolder = getFolderForIdentifier(itemClean);
+                  if (fs.existsSync(itemFolder)) {
+                    await applyBoxShotsToIsbn(itemClean, b.lotNumber, b.boxNumber, itemFolder, true);
+                  }
+                }
+                const updatedBoxShots = getBoxShots(b.lotNumber, b.boxNumber);
+                broadcastSession('BOX_SHOT_SAVED', {
+                  lotNumber: b.lotNumber,
+                  boxNumber: b.boxNumber,
+                  boxKey: canonicalKey,
+                  boxShots: updatedBoxShots
+                });
+              }
+            }
+
+            return { ok: true, count: syncedCount };
+          } catch (e) {
+            return { ok: false, count: 0 };
           }
-          markPeerSuccess(peerAddr);
-          if (!res.ok) return 0;
+        })
+      );
 
-          const data = await res.json().catch(() => null);
-          const peerBoxes = (data?.boxes || []).filter(b => b.hasBoxShot || b.hasUnboxShot);
-          if (peerBoxes.length === 0) return 0;
-
-          const peerEntry = peerRegistry.get(peerAddr);
-          let syncedCount = 0;
-          let processedIdx = 0;
-          for (const b of peerBoxes) {
-            processedIdx++;
-            if (processedIdx % 50 === 0) {
-              await new Promise(r => setImmediate(r));
-            }
-            if (!b.boxNumber || !canonicalizeBoxNumber(b.boxNumber)) continue;
-            const canonicalKey = getBoxKey(b.lotNumber, b.boxNumber);
-            if (!canonicalKey) continue;
-
-            // Fast 0-disk-I/O check against in-memory local box index
-            const localRec = localDiskIdx.byExactKey.get(canonicalKey);
-            const localShots = localRec?.boxShots || null;
-            const localMeta = localShots?.boxMeta || null;
-
-            const peerSavedAt1 = b.boxMeta?.shots?.[1]?.savedAt;
-            const localSavedAt1 = localMeta?.shots?.[1]?.savedAt;
-            const isNewer1 = Boolean(
-              parseTimestampMs(peerSavedAt1) > 0 &&
-              parseTimestampMs(localSavedAt1) > 0 &&
-              parseTimestampMs(peerSavedAt1) > parseTimestampMs(localSavedAt1) + 1000
-            );
-            const needShot1 = Boolean(
-              b.hasBoxShot &&
-              b.boxShotUrl &&
-              doesBoxUrlMatchLotAndBox(b.boxShotUrl, b.lotNumber, b.boxNumber, { allowBothUnassigned: true }) &&
-              (!localShots?.hasBoxShot || isNewer1)
-            );
-
-            const peerSavedAt2 = b.boxMeta?.shots?.[2]?.savedAt;
-            const localSavedAt2 = localMeta?.shots?.[2]?.savedAt;
-            const isNewer2 = Boolean(
-              parseTimestampMs(peerSavedAt2) > 0 &&
-              parseTimestampMs(localSavedAt2) > 0 &&
-              parseTimestampMs(peerSavedAt2) > parseTimestampMs(localSavedAt2) + 1000
-            );
-            const needShot2 = Boolean(
-              b.hasUnboxShot &&
-              b.unboxShotUrl &&
-              doesBoxUrlMatchLotAndBox(b.unboxShotUrl, b.lotNumber, b.boxNumber, { allowBothUnassigned: true }) &&
-              (!localShots?.hasUnboxShot || isNewer2)
-            );
-
-            if (!needShot1 && !needShot2) continue;
-
-            const isJag = isJaguarLot(b.lotNumber);
-            const targetClient = isJag ? 'Jaguar' : 'Mustang';
-            const targetStorage = config.clientProfiles?.[targetClient]?.storagePath || config.storagePath;
-            const boxDir = path.join(targetStorage, '_boxes', canonicalKey);
-            const metaPath = path.join(boxDir, 'box_meta.json');
-
-            let boxUpdated = false;
-            let updatedShot1Meta = null;
-            let updatedShot2Meta = null;
-
-            if (needShot1) {
-              const shot1Target = path.join(boxDir, 'shot_1_box_a.jpg');
-              const s1Res = await fetch(`http://${peerAddr}${b.boxShotUrl}`, {
-                headers: getLocalHeadersForPeer(),
-                signal: AbortSignal.timeout(4000)
-              }).catch(() => null);
-              if (s1Res && s1Res.ok) {
-                await fs.ensureDir(boxDir);
-                const bBuf1 = Buffer.from(await s1Res.arrayBuffer());
-                if (bBuf1.length > 1024) {
-                  await fs.writeFile(shot1Target, bBuf1);
-                  updatedShot1Meta = b.boxMeta?.shots?.[1] || {
-                    filename: 'shot_1_box_a.jpg',
-                    savedAt: peerSavedAt1 || new Date().toISOString(),
-                    type: 'Box A',
-                    sourceStation: b.boxMeta?.sourceStation || peerEntry?.stationName || peerAddr.split(':')[0]
-                  };
-                  syncedCount++;
-                  boxUpdated = true;
-                }
-              }
-            }
-
-            if (needShot2) {
-              const shot2Target = path.join(boxDir, 'shot_2_box_b.jpg');
-              const s2Res = await fetch(`http://${peerAddr}${b.unboxShotUrl}`, {
-                headers: getLocalHeadersForPeer(),
-                signal: AbortSignal.timeout(4000)
-              }).catch(() => null);
-              if (s2Res && s2Res.ok) {
-                await fs.ensureDir(boxDir);
-                const bBuf2 = Buffer.from(await s2Res.arrayBuffer());
-                if (bBuf2.length > 1024) {
-                  await fs.writeFile(shot2Target, bBuf2);
-                  updatedShot2Meta = b.boxMeta?.shots?.[2] || {
-                    filename: 'shot_2_box_b.jpg',
-                    savedAt: peerSavedAt2 || new Date().toISOString(),
-                    type: 'Box B',
-                    sourceStation: b.boxMeta?.sourceStation || peerEntry?.stationName || peerAddr.split(':')[0]
-                  };
-                  syncedCount++;
-                  boxUpdated = true;
-                }
-              }
-            }
-
-            // If local box shots were updated, update box_meta.json, notify UI, and propagate to local journals in this exact (Lot, Box)
-            if (boxUpdated) {
-              const mergedShots = { ...(localMeta?.shots || {}), ...(b.boxMeta?.shots || {}) };
-              if (updatedShot1Meta) mergedShots[1] = updatedShot1Meta;
-              if (updatedShot2Meta) mergedShots[2] = updatedShot2Meta;
-              const mergedMeta = {
-                ...(localMeta || {}),
-                ...(b.boxMeta || {}),
-                lotNumber: isUnassignedLot(b.lotNumber) ? 'Unassigned' : String(b.lotNumber).trim(),
-                boxNumber: String(b.boxNumber),
-                sourceStation: b.boxMeta?.sourceStation || peerEntry?.stationName || peerAddr.split(':')[0],
-                shots: mergedShots
-              };
-              try { await fs.writeJson(metaPath, mergedMeta, { spaces: 2 }); } catch (e) {}
-              updateBoxInDiskCache(b.lotNumber, b.boxNumber, boxDir);
-              const matchingItems = getManifestItemsForBox(b.lotNumber, b.boxNumber);
-              for (const item of matchingItems) {
-                const itemClean = sanitizeIsbn(item.isbn);
-                const itemFolder = getFolderForIdentifier(itemClean);
-                if (fs.existsSync(itemFolder)) {
-                  await applyBoxShotsToIsbn(itemClean, b.lotNumber, b.boxNumber, itemFolder, true);
-                }
-              }
-              const updatedBoxShots = getBoxShots(b.lotNumber, b.boxNumber);
-              broadcastSession('BOX_SHOT_SAVED', {
-                lotNumber: b.lotNumber,
-                boxNumber: b.boxNumber,
-                boxKey: canonicalKey,
-                boxShots: updatedBoxShots
-              });
-            }
-          }
-
-          return syncedCount;
-        } catch (e) {
-          return 0;
+      for (const r of peerResults) {
+        if (r.status === 'fulfilled' && r.value) {
+          if (r.value.ok) responded++;
+          synced += r.value.count || 0;
         }
-      })
-    );
-
-    for (const r of peerResults) {
-      if (r.status === 'fulfilled' && typeof r.value === 'number') {
-        totalSyncedCount += r.value;
       }
+      return { responded, synced };
+    };
+
+    const primaryRes = await syncFromPeerList(primaryPeers);
+    totalSyncedCount += primaryRes.synced;
+
+    // Only hit book_level relay peers when no primary Box Station responded (prevents wasted LAN traffic on 7 PCs)
+    if (primaryRes.responded === 0 && fallbackPeers.length > 0) {
+      const fallbackRes = await syncFromPeerList(fallbackPeers);
+      totalSyncedCount += fallbackRes.synced;
     }
 
     if (totalSyncedCount > 0) {
-      console.log(`[PeerSync] Automatically synchronized ${totalSyncedCount} new box shot(s) from Box Station peer(s)`);
+      console.log(`[PeerSync] Automatically synchronized ${totalSyncedCount} new box shot(s) from peer(s)`);
       broadcastSession('PEER_BOXES_SYNCED', { count: totalSyncedCount });
     }
     return totalSyncedCount;
@@ -9228,6 +9369,16 @@ app.post('/api/boxes/undo-shot', async (req, res) => {
     const sNum = parseInt(shotNumber, 10);
     if (!boxNumber || (sNum !== 1 && sNum !== 2)) {
       return res.status(400).json({ error: 'Valid boxNumber and shotNumber (1 or 2) required' });
+    }
+
+    // Protect PC 1 & PC 2 Box A/B shots: never let a book_level PC delete box-level captures on a Box Station
+    const senderRole = typeof req.headers['x-peer-role'] === 'string' ? req.headers['x-peer-role'].trim() : '';
+    const isLocalBoxStation = config.stationRole === 'box_level' || config.stationRole === 'all_in_one' || config.stationRole === 'box_spine';
+    if (req.body.isReplication && isLocalBoxStation && senderRole === 'book_level') {
+      return res.json({ success: true, ignored: true, reason: 'Protected Box A/B shots on Box Station' });
+    }
+    if (!req.body.isReplication && !isLocalBoxStation) {
+      return res.status(403).json({ error: 'Only Box Stations (PC 1 / PC 2) can delete Box A/B shots.' });
     }
 
     const key = getBoxKey(lotNumber, boxNumber);
@@ -9535,12 +9686,170 @@ app.get('/api/sync/journal-manifest', async (req, res) => {
   }
 });
 
+let isSyncingManifestFromPeer = false;
+
+async function replicateManifestToPeers(options = {}) {
+  const { allowEmpty = false } = options;
+  if (!config.peerSyncEnabled) return 0;
+  const peers = getAllTargetPeers().filter(addr => isPeerAvailable(addr));
+  if (peers.length === 0) return 0;
+
+  const payload = JSON.stringify({
+    manifestData,
+    allowEmpty,
+    sourceStation: getLocalStationName(),
+    isReplication: true
+  });
+
+  let successCount = 0;
+  await Promise.allSettled(
+    peers.map(async (peerAddr) => {
+      try {
+        const res = await fetch(`http://${peerAddr}/api/sync/receive-manifest`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...getLocalHeadersForPeer() },
+          body: payload,
+          signal: AbortSignal.timeout(20000)
+        });
+        if (res.ok) {
+          markPeerSuccess(peerAddr);
+          successCount++;
+        } else {
+          console.warn(`[ManifestSync] Replication to ${peerAddr} returned HTTP ${res.status}`);
+        }
+      } catch (err) {
+        markPeerFailure(peerAddr);
+        console.warn(`[ManifestSync] Could not replicate manifest to ${peerAddr}:`, err.message);
+      }
+    })
+  );
+  if (successCount > 0) {
+    console.log(`[ManifestSync] Replicated manifest (${manifestData.totalCount} items) to ${successCount} peer PC(s).`);
+  }
+  return successCount;
+}
+
+async function syncManifestFromPeers() {
+  if (!config.peerSyncEnabled) return false;
+  if (isSyncingManifestFromPeer) return false;
+  const primaryPeers = getPrimaryBoxSourcePeers().filter(addr => isPeerAvailable(addr));
+  const fallbackPeers = getFallbackRelayPeers().filter(addr => isPeerAvailable(addr));
+  if (primaryPeers.length === 0 && fallbackPeers.length === 0) return false;
+
+  isSyncingManifestFromPeer = true;
+  try {
+    const localCount = manifestData.totalCount || (Array.isArray(manifestData.items) ? manifestData.items.length : 0);
+    const localUpdatedMs = parseTimestampMs(manifestData.lastUpdated);
+
+    const probePeers = async (peerList) => {
+      if (peerList.length === 0) return [];
+      const probes = await Promise.allSettled(
+        peerList.map(async (peerAddr) => {
+          try {
+            const res = await fetch(`http://${peerAddr}/api/manifest/version`, {
+              headers: getLocalHeadersForPeer(),
+              signal: AbortSignal.timeout(2500)
+            }).catch(() => null);
+            if (!res) {
+              markPeerFailure(peerAddr);
+              return null;
+            }
+            markPeerSuccess(peerAddr);
+            if (!res.ok) return null;
+            const v = await res.json().catch(() => null);
+            if (!v || !v.totalCount || v.totalCount <= 0) return null;
+            return { peerAddr, ...v, updatedMs: parseTimestampMs(v.lastUpdated) };
+          } catch (e) {
+            return null;
+          }
+        })
+      );
+      return probes.filter(r => r.status === 'fulfilled' && r.value).map(r => r.value);
+    };
+
+    // Probe Box Stations (PC 1 & PC 2) first; fall back to relay peers only if no Box Station has a manifest
+    let candidates = await probePeers(primaryPeers);
+    if (candidates.length === 0 && fallbackPeers.length > 0) {
+      candidates = await probePeers(fallbackPeers);
+    }
+
+    if (candidates.length === 0) return false;
+
+    candidates.sort((a, b) => {
+      const aIsBox = a.stationRole === 'box_level' ? 0 : (a.stationRole === 'all_in_one' || a.stationRole === 'box_spine' ? 1 : 2);
+      const bIsBox = b.stationRole === 'box_level' ? 0 : (b.stationRole === 'all_in_one' || b.stationRole === 'box_spine' ? 1 : 2);
+      if (aIsBox !== bIsBox) return aIsBox - bIsBox;
+      return (b.updatedMs || 0) - (a.updatedMs || 0);
+    });
+
+    const best = candidates[0];
+    const shouldPull =
+      localCount === 0 ||
+      (best.updatedMs > 0 && best.updatedMs > localUpdatedMs + 1000) ||
+      (best.stationRole === 'box_level' && best.totalCount !== localCount && best.updatedMs >= localUpdatedMs);
+
+    if (!shouldPull) return false;
+
+    const fullRes = await fetch(`http://${best.peerAddr}/api/manifest`, {
+      headers: getLocalHeadersForPeer(),
+      signal: AbortSignal.timeout(20000)
+    }).catch(() => null);
+    if (!fullRes || !fullRes.ok) return false;
+
+    const incoming = await fullRes.json().catch(() => null);
+    const applied = applyManifestSnapshot(incoming, {
+      allowEmpty: false,
+      sourceStation: best.stationName || best.peerAddr
+    });
+    if (applied) {
+      console.log(`[ManifestSync] Pulled manifest (${incoming.items.length} items) from ${best.stationName || best.peerAddr}`);
+    }
+    return applied;
+  } finally {
+    isSyncingManifestFromPeer = false;
+  }
+}
+
+app.post('/api/sync/receive-manifest', (req, res) => {
+  try {
+    const { manifestData: incoming, allowEmpty = false, sourceStation = '' } = req.body || {};
+    if (!incoming || !Array.isArray(incoming.items)) {
+      return res.status(400).json({ error: 'Valid manifestData.items array required' });
+    }
+    // Never let an empty peer overwrite a non-empty manifest unless explicitly allowed from a Box Station
+    if (incoming.items.length === 0 && !allowEmpty) {
+      return res.json({ success: true, ignored: true, reason: 'Empty manifest ignored' });
+    }
+    const senderRole = typeof req.headers['x-peer-role'] === 'string' ? req.headers['x-peer-role'].trim() : '';
+    if (allowEmpty && incoming.items.length === 0 && senderRole === 'book_level') {
+      return res.json({ success: true, ignored: true, reason: 'book_level cannot clear manifest' });
+    }
+    const applied = applyManifestSnapshot(incoming, {
+      allowEmpty: Boolean(allowEmpty),
+      sourceStation: sourceStation || (typeof req.headers['x-peer-station'] === 'string' ? req.headers['x-peer-station'].trim() : '')
+    });
+    res.json({ success: applied, totalCount: manifestData.totalCount, lastUpdated: manifestData.lastUpdated });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.all('/api/sync/pull-manifest', async (req, res) => {
+  try {
+    const updated = await syncManifestFromPeers();
+    res.json({ success: true, updated, totalCount: manifestData.totalCount, lastUpdated: manifestData.lastUpdated });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 app.all('/api/sync/pull-all', async (req, res) => {
   try {
+    const manifestUpdated = await syncManifestFromPeers();
     const boxCount = await syncAllBoxShotsFromPeer();
     const journalCount = await syncAllJournalsFromPeer();
-    broadcastSession('JOURNALS_SYNCED', { boxCount, journalCount, total: boxCount + journalCount });
-    res.json({ success: true, count: boxCount + journalCount, boxCount, journalCount });
+    broadcastSession('JOURNALS_SYNCED', { boxCount, journalCount, manifestUpdated, total: boxCount + journalCount });
+    res.json({ success: true, count: boxCount + journalCount, boxCount, journalCount, manifestUpdated });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -9716,6 +10025,7 @@ async function addAndProbePeer(rawIp, rawPort = 3001) {
 
   if (reachable) {
     setImmediate(() => {
+      syncManifestFromPeers().catch(() => {});
       syncAllBoxShotsFromPeer().catch(() => {});
       if (config.peerSyncMode === 'full_mirror') {
         syncAllJournalsFromPeer().catch(() => {});
@@ -9822,11 +10132,24 @@ app.post('/api/sync/receive-box-shot', async (req, res) => {
     }
     const cleanBase64 = imageBase64.replace(/^data:image\/\w+;base64,/, '');
     const buffer = Buffer.from(cleanBase64, 'base64');
-    const targetClient = client || (isJaguarLot(lotNumber) ? 'Jaguar' : 'Mustang');
+    const targetClient = (lotNumber && !isUnassignedLot(lotNumber))
+      ? (isJaguarLot(lotNumber, '', client) ? 'Jaguar' : 'Mustang')
+      : (client || (isJaguarLot(lotNumber) ? 'Jaguar' : 'Mustang'));
     const resolvedSourceStation =
       (sourceStation && String(sourceStation).trim()) ||
       (typeof req.headers['x-peer-station'] === 'string' && req.headers['x-peer-station'].trim()) ||
       'Box Station';
+    // Protect PC 1 & PC 2 Box A/B shots: never let a book_level PC overwrite an existing capture on a Box Station
+    const senderRole = typeof req.headers['x-peer-role'] === 'string' ? req.headers['x-peer-role'].trim() : '';
+    const isLocalBoxStation = config.stationRole === 'box_level' || config.stationRole === 'all_in_one' || config.stationRole === 'box_spine';
+    if (isLocalBoxStation && senderRole === 'book_level') {
+      const existingLocalBox = getBoxShots(lotNumber, boxNumber);
+      const alreadyHasShot = sNum === 1 ? existingLocalBox.hasBoxShot : existingLocalBox.hasUnboxShot;
+      if (alreadyHasShot) {
+        return res.json({ success: true, ignored: true, reason: 'Existing Box A/B shot protected on Box Station' });
+      }
+    }
+
     await saveBoxShotToFile(lotNumber, boxNumber, sNum, buffer, blurScore, targetClient, resolvedSourceStation, savedAt || null);
     const boxShots = getBoxShots(lotNumber, boxNumber);
     const boxKey = getBoxKey(lotNumber, boxNumber);
@@ -11673,7 +11996,8 @@ setTimeout(async () => {
   await migrateAllLegacyMetadata();
 
   if (config.peerSyncEnabled) {
-    console.log(`[System Daemon] Syncing box shots from Box Station peer PCs (mode=${config.peerSyncMode || 'box_only'})...`);
+    console.log(`[System Daemon] Syncing manifest & box shots from Box Station peer PCs (mode=${config.peerSyncMode || 'box_only'})...`);
+    await syncManifestFromPeers();
     await syncAllBoxShotsFromPeer();
     if (config.peerSyncMode === 'full_mirror') {
       await syncAllJournalsFromPeer();
@@ -11692,6 +12016,12 @@ setInterval(() => {
     syncAllJournalsFromPeer().catch(() => {});
   }
 }, 12000);
+
+// Lightweight manifest version check every 15 seconds (~120 bytes per peer; pulls full manifest only when PC 1 imports/updates)
+setInterval(() => {
+  if (!config.peerSyncEnabled) return;
+  syncManifestFromPeers().catch(() => {});
+}, 15000);
 
 // Periodic subnet re-scan fallback every 60s when no peer is currently reachable (e.g. UDP broadcast blocked or PC booted later)
 setInterval(() => {

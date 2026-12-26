@@ -438,6 +438,28 @@ export function App() {
 
   const statusFetchInFlightRef = useRef<Promise<void> | null>(null);
 
+  const manifestFetchInFlightRef = useRef<Promise<void> | null>(null);
+  const fetchManifestOnly = useCallback(async () => {
+    if (manifestFetchInFlightRef.current) return manifestFetchInFlightRef.current;
+    const task = (async () => {
+      try {
+        const resManifest = await fetchWithRetry('/api/manifest', undefined, { retries: 2 });
+        if (resManifest.ok) {
+          const m = await resManifest.json();
+          setManifestData(m);
+          setManifestCount(m.totalCount || 0);
+        }
+        fetchBoxesList();
+      } catch (e) {
+        console.warn('Failed to refresh manifest:', e);
+      } finally {
+        manifestFetchInFlightRef.current = null;
+      }
+    })();
+    manifestFetchInFlightRef.current = task;
+    return task;
+  }, [fetchBoxesList]);
+
   // Fetch status & optionally config/manifest
   const fetchStatus = useCallback(async (includeManifest: boolean = false) => {
     if (!includeManifest && statusFetchInFlightRef.current) {
@@ -667,7 +689,7 @@ export function App() {
             }));
           }
         } else if (msg.type === 'MANIFEST_UPDATED') {
-          fetchStatus(true);
+          fetchManifestOnly();
         } else if (msg.type === 'S3_AUTO_UPLOADED') {
           if (msg.isbn && msg.isbn === activeIsbnRef.current && msg.s3Upload) {
             setMetadata(prev => prev ? { ...prev, s3Upload: msg.s3Upload } : prev);
@@ -683,7 +705,7 @@ export function App() {
     return () => {
       es.close();
     };
-  }, [fetchBoxesList, fetchStatus]);
+  }, [fetchBoxesList, fetchStatus, fetchManifestOnly]);
 
   // Global Ctrl+K shortcut for Quick Search
   useEffect(() => {
