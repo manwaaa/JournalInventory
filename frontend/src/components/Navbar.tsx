@@ -241,7 +241,7 @@ export const Navbar: React.FC<NavbarProps> = ({
     }
   };
   return (
-    <header className="sticky top-0 z-30 w-full glass-panel border-b border-blue-100/90 dark:border-slate-800/90 transition-colors shadow-[0_4px_16px_rgba(24,62,142,0.03)] dark:shadow-[0_4px_16px_rgba(0,0,0,0.4)]">
+    <header className="sticky top-0 z-30 w-full glass-panel border-b border-brand-200/80 dark:border-slate-800/90 transition-colors shadow-[0_4px_16px_rgba(15,23,42,0.04)] dark:shadow-[0_4px_16px_rgba(0,0,0,0.4)]">
       <div className="w-full px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4 relative">
         
         {/* Far Left: Brand Title */}
@@ -251,23 +251,23 @@ export const Navbar: React.FC<NavbarProps> = ({
               <Camera className="w-5 h-5" />
             </div>
             <span className="font-extrabold text-base sm:text-lg tracking-tight text-slate-900 dark:text-white whitespace-nowrap">
-              Verification <span className="text-brand-700 dark:text-blue-400 bg-gradient-to-r from-brand-700 to-indigo-600 dark:from-blue-400 dark:to-indigo-400 bg-clip-text text-transparent">Images</span>
+              Verification <span className="text-brand-700 dark:text-brand-400 bg-gradient-to-r from-brand-800 via-brand-600 to-brand-500 dark:from-brand-300 dark:to-brand-500 bg-clip-text text-transparent">Images</span>
             </span>
           </div>
 
           {/* Inline Role Selector for smaller screens */}
           {viewMode === 'CAPTURE' && (
-            <div className="flex xl:hidden items-center bg-gradient-to-r from-slate-100 to-blue-50/70 dark:from-slate-800 dark:to-slate-800/80 p-1 rounded-xl border border-slate-200/80 dark:border-slate-700 shadow-xs relative shrink-0" title="Select Workstation Role">
+            <div className="flex xl:hidden items-center bg-gradient-to-r from-brand-50 to-brand-100/70 dark:from-slate-800 dark:to-slate-800/80 p-1 rounded-xl border border-brand-200/80 dark:border-slate-700 shadow-xs relative shrink-0" title="Select Workstation Role">
               <button
                 onClick={() => setStationRole('box_level')}
                 className={`flex items-center space-x-1 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] font-bold transition-all duration-300 transform active:scale-95 cursor-pointer ${
                   stationRole === 'box_level'
-                    ? 'bg-gradient-to-r from-blue-600 to-blue-700 text-white shadow-md shadow-blue-500/25 scale-[1.02]'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-blue-700 dark:hover:text-white hover:bg-white/60 dark:hover:bg-slate-700/60'
+                    ? 'btn-primary-gradient text-white shadow-md shadow-brand-500/25 scale-[1.02]'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-brand-700 dark:hover:text-white hover:bg-white/60 dark:hover:bg-slate-700/60'
                 }`}
                 title="Box Station (PC 1 & PC 2): Captures Shot 1 (Box A) & Shot 2 (Box B) and broadcasts them to Book Stations (PC 3–PC 7)"
               >
-                <Package className={`w-3.5 h-3.5 ${stationRole === 'box_level' ? 'text-white animate-pulse' : 'text-blue-600 dark:text-blue-400'}`} />
+                <Package className={`w-3.5 h-3.5 ${stationRole === 'box_level' ? 'text-white animate-pulse' : 'text-brand-600 dark:text-brand-400'}`} />
                 <span>Box (1-2)</span>
               </button>
 
@@ -275,12 +275,12 @@ export const Navbar: React.FC<NavbarProps> = ({
                 onClick={() => setStationRole('book_level')}
                 className={`flex items-center space-x-1 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] font-bold transition-all duration-300 transform active:scale-95 cursor-pointer ${
                   stationRole === 'book_level'
-                    ? 'bg-gradient-to-r from-indigo-600 to-indigo-700 text-white shadow-md shadow-indigo-500/25 scale-[1.02]'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-indigo-700 dark:hover:text-white hover:bg-white/60 dark:hover:bg-slate-700/60'
+                    ? 'btn-primary-gradient text-white shadow-md shadow-brand-500/25 scale-[1.02]'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-brand-700 dark:hover:text-white hover:bg-white/60 dark:hover:bg-slate-700/60'
                 }`}
                 title="Book Station (PC 3–PC 7): Inherits Box A & Box B from PC 1 & PC 2, captures Shots 3 to 7 individually"
               >
-                <BookOpen className={`w-3.5 h-3.5 ${stationRole === 'book_level' ? 'text-white animate-pulse' : 'text-indigo-600 dark:text-indigo-400'}`} />
+                <BookOpen className={`w-3.5 h-3.5 ${stationRole === 'book_level' ? 'text-white animate-pulse' : 'text-brand-600 dark:text-brand-400'}`} />
                 <span>Book (3-7)</span>
               </button>
 
@@ -288,12 +288,12 @@ export const Navbar: React.FC<NavbarProps> = ({
                 onClick={() => setStationRole('all_in_one')}
                 className={`flex items-center space-x-1 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] font-bold transition-all duration-300 transform active:scale-95 cursor-pointer ${
                   stationRole === 'all_in_one'
-                    ? 'bg-gradient-to-r from-emerald-600 to-teal-700 text-white shadow-md shadow-emerald-500/25 scale-[1.02]'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-emerald-700 dark:hover:text-white hover:bg-white/60 dark:hover:bg-slate-700/60'
+                    ? 'btn-primary-gradient text-white shadow-md shadow-brand-500/25 scale-[1.02]'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-brand-700 dark:hover:text-white hover:bg-white/60 dark:hover:bg-slate-700/60'
                 }`}
                 title="Full Station: Complete Verification (Captures both Box 1-2 and Book 3-7 on this PC)"
               >
-                <Layers className={`w-3.5 h-3.5 ${stationRole === 'all_in_one' ? 'text-white animate-pulse' : 'text-emerald-600 dark:text-emerald-400'}`} />
+                <Layers className={`w-3.5 h-3.5 ${stationRole === 'all_in_one' ? 'text-white animate-pulse' : 'text-brand-600 dark:text-brand-400'}`} />
                 <span>Full (1-7)</span>
               </button>
 
@@ -304,17 +304,17 @@ export const Navbar: React.FC<NavbarProps> = ({
         {/* Aligned with max-w-7xl Card Container (RECEIVING & VERIFICATION) on desktop */}
         {viewMode === 'CAPTURE' && (
           <div className="hidden xl:flex absolute inset-0 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pointer-events-none items-center justify-start">
-            <div className="pointer-events-auto flex items-center bg-gradient-to-r from-slate-100 to-blue-50/70 dark:from-slate-800 dark:to-slate-800/80 p-1 rounded-xl border border-slate-200/80 dark:border-slate-700 shadow-xs relative shrink-0" title="Select Workstation Role">
+            <div className="pointer-events-auto flex items-center bg-gradient-to-r from-brand-50 to-brand-100/70 dark:from-slate-800 dark:to-slate-800/80 p-1 rounded-xl border border-brand-200/80 dark:border-slate-700 shadow-xs relative shrink-0" title="Select Workstation Role">
               <button
                 onClick={() => setStationRole('box_level')}
                 className={`flex items-center space-x-1 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] font-bold transition-all duration-300 transform active:scale-95 cursor-pointer ${
                   stationRole === 'box_level'
-                    ? 'bg-gradient-to-r from-blue-600 to-blue-700 text-white shadow-md shadow-blue-500/25 scale-[1.02]'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-blue-700 dark:hover:text-white hover:bg-white/60 dark:hover:bg-slate-700/60'
+                    ? 'btn-primary-gradient text-white shadow-md shadow-brand-500/25 scale-[1.02]'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-brand-700 dark:hover:text-white hover:bg-white/60 dark:hover:bg-slate-700/60'
                 }`}
                 title="Box Station (PC 1 & PC 2): Captures Shot 1 (Box A) & Shot 2 (Box B) and broadcasts them to Book Stations (PC 3–PC 7)"
               >
-                <Package className={`w-3.5 h-3.5 ${stationRole === 'box_level' ? 'text-white animate-pulse' : 'text-blue-600 dark:text-blue-400'}`} />
+                <Package className={`w-3.5 h-3.5 ${stationRole === 'box_level' ? 'text-white animate-pulse' : 'text-brand-600 dark:text-brand-400'}`} />
                 <span>Box (1-2)</span>
               </button>
 
@@ -322,12 +322,12 @@ export const Navbar: React.FC<NavbarProps> = ({
                 onClick={() => setStationRole('book_level')}
                 className={`flex items-center space-x-1 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] font-bold transition-all duration-300 transform active:scale-95 cursor-pointer ${
                   stationRole === 'book_level'
-                    ? 'bg-gradient-to-r from-indigo-600 to-indigo-700 text-white shadow-md shadow-indigo-500/25 scale-[1.02]'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-indigo-700 dark:hover:text-white hover:bg-white/60 dark:hover:bg-slate-700/60'
+                    ? 'btn-primary-gradient text-white shadow-md shadow-brand-500/25 scale-[1.02]'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-brand-700 dark:hover:text-white hover:bg-white/60 dark:hover:bg-slate-700/60'
                 }`}
                 title="Book Station (PC 3–PC 7): Inherits Box A & Box B from PC 1 & PC 2, captures Shots 3 to 7 individually"
               >
-                <BookOpen className={`w-3.5 h-3.5 ${stationRole === 'book_level' ? 'text-white animate-pulse' : 'text-indigo-600 dark:text-indigo-400'}`} />
+                <BookOpen className={`w-3.5 h-3.5 ${stationRole === 'book_level' ? 'text-white animate-pulse' : 'text-brand-600 dark:text-brand-400'}`} />
                 <span>Book (3-7)</span>
               </button>
 
@@ -335,12 +335,12 @@ export const Navbar: React.FC<NavbarProps> = ({
                 onClick={() => setStationRole('all_in_one')}
                 className={`flex items-center space-x-1 px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] font-bold transition-all duration-300 transform active:scale-95 cursor-pointer ${
                   stationRole === 'all_in_one'
-                    ? 'bg-gradient-to-r from-emerald-600 to-teal-700 text-white shadow-md shadow-emerald-500/25 scale-[1.02]'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-emerald-700 dark:hover:text-white hover:bg-white/60 dark:hover:bg-slate-700/60'
+                    ? 'btn-primary-gradient text-white shadow-md shadow-brand-500/25 scale-[1.02]'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-brand-700 dark:hover:text-white hover:bg-white/60 dark:hover:bg-slate-700/60'
                 }`}
                 title="Full Station: Complete Verification (Captures both Box 1-2 and Book 3-7 on this PC)"
               >
-                <Layers className={`w-3.5 h-3.5 ${stationRole === 'all_in_one' ? 'text-white animate-pulse' : 'text-emerald-600 dark:text-emerald-400'}`} />
+                <Layers className={`w-3.5 h-3.5 ${stationRole === 'all_in_one' ? 'text-white animate-pulse' : 'text-brand-600 dark:text-brand-400'}`} />
                 <span>Full (1-7)</span>
               </button>
 
@@ -359,7 +359,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 onClick={() => onSelectClient('Mustang')}
                 className={`flex items-center space-x-1.5 px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all duration-200 cursor-pointer ${
                   (activeClient || 'Mustang').toLowerCase() === 'mustang'
-                    ? 'bg-gradient-to-r from-blue-600 to-blue-700 text-white shadow-sm shadow-blue-500/30 keep-mustang-blue'
+                    ? 'bg-gradient-to-r from-blue-700 via-blue-600 to-sky-500 text-white shadow-md shadow-blue-500/35 keep-mustang-blue'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-white dark:hover:bg-slate-700/60'
                 }`}
                 title="Client: Mustang (Folder: C:\Journal_Proofs\Mustang | S3: innoscanmussgp1-s3)"
@@ -372,7 +372,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 onClick={() => onSelectClient('Jaguar')}
                 className={`flex items-center space-x-1.5 px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all duration-200 cursor-pointer ${
                   (activeClient || '').toLowerCase() === 'jaguar'
-                    ? 'bg-gradient-to-r from-emerald-600 to-green-600 text-white shadow-sm shadow-green-500/30'
+                    ? 'bg-gradient-to-r from-emerald-800 via-emerald-600 to-green-500 text-white shadow-md shadow-emerald-500/35 keep-jaguar-green'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-white dark:hover:bg-slate-700/60'
                 }`}
                 title="Client: Jaguar (Folder: C:\Journal_Proofs\Jaguar | S3: innoscanjagjx1-s3)"
@@ -384,7 +384,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           )}
 
           {/* View Mode Toggle: Capture vs Search & View vs S3 Cloud Explorer */}
-          <div className="flex items-center bg-gradient-to-r from-blue-50/80 to-indigo-50/60 dark:from-slate-800 dark:to-slate-800/80 p-1 rounded-xl border border-blue-100 dark:border-slate-700 shadow-xs">
+          <div className="flex items-center bg-gradient-to-r from-brand-50 to-brand-100/70 dark:from-slate-800 dark:to-slate-800/80 p-1 rounded-xl border border-brand-200/80 dark:border-slate-700 shadow-xs">
             <button
               onClick={() => setViewMode('CAPTURE')}
               className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all duration-300 transform active:scale-95 cursor-pointer ${
@@ -411,12 +411,12 @@ export const Navbar: React.FC<NavbarProps> = ({
               onClick={() => setViewMode('S3_EXPLORER')}
               className={`flex items-center space-x-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all duration-300 transform active:scale-95 cursor-pointer ${
                 viewMode === 'S3_EXPLORER'
-                  ? 'bg-gradient-to-r from-purple-600 to-indigo-600 text-white shadow-md shadow-purple-500/25 scale-[1.02]'
-                  : 'text-slate-600 dark:text-slate-300 hover:text-purple-700 dark:hover:text-white hover:bg-white/60 dark:hover:bg-slate-700/60'
+                  ? 'btn-primary-gradient text-white shadow-md shadow-brand-500/25 scale-[1.02]'
+                  : 'text-slate-600 dark:text-slate-300 hover:text-brand-700 dark:hover:text-white hover:bg-white/60 dark:hover:bg-slate-700/60'
               }`}
               title="AWS S3 Cloud Explorer with 7-Shot Quality Verification & 25-Column Client Export"
             >
-              <Cloud className="w-3.5 h-3.5 text-purple-400" />
+              <Cloud className={`w-3.5 h-3.5 ${viewMode === 'S3_EXPLORER' ? 'text-white' : 'text-brand-600 dark:text-brand-400'}`} />
               <span className="hidden sm:inline">S3 Explorer</span>
             </button>
           </div>
@@ -425,12 +425,12 @@ export const Navbar: React.FC<NavbarProps> = ({
           <button
             onClick={onOpenManifestModal}
             title="Import or View Processing Manifest"
-            className="flex items-center space-x-1.5 px-3.5 py-1.5 text-xs font-bold rounded-xl text-brand-700 dark:text-blue-300 btn-secondary-gradient transition-all cursor-pointer"
+            className="flex items-center space-x-1.5 px-3.5 py-1.5 text-xs font-bold rounded-xl text-brand-700 dark:text-brand-300 btn-secondary-gradient transition-all cursor-pointer"
           >
-            <FileSpreadsheet className="w-3.5 h-3.5 text-brand-600 dark:text-blue-400" />
+            <FileSpreadsheet className="w-3.5 h-3.5 text-brand-600 dark:text-brand-400" />
             <span className="hidden sm:inline">Manifest</span>
             {manifestItemCount > 0 && (
-              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-brand-100 dark:bg-blue-950/80 text-brand-700 dark:text-blue-300 border border-brand-200 dark:border-blue-800">
+              <span className="px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-brand-100 dark:bg-brand-950/80 text-brand-700 dark:text-brand-300 border border-brand-200 dark:border-brand-800">
                 {manifestItemCount}
               </span>
             )}
@@ -695,17 +695,17 @@ export const Navbar: React.FC<NavbarProps> = ({
               <button
                 type="button"
                 onClick={() => setUserMenuOpen(prev => !prev)}
-                className="relative flex items-center space-x-1.5 px-3 py-1.5 rounded-full bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/60 dark:hover:bg-indigo-900/70 border border-indigo-200 dark:border-indigo-800 text-indigo-800 dark:text-indigo-200 text-xs font-bold transition-all cursor-pointer"
+                className="relative flex items-center space-x-1.5 px-3 py-1.5 rounded-full bg-brand-50 hover:bg-brand-100 dark:bg-brand-950/60 dark:hover:bg-brand-900/70 border border-brand-200 dark:border-brand-800 text-brand-800 dark:text-brand-200 text-xs font-bold transition-all cursor-pointer"
                 title={`Signed in as ${currentUser.username}${currentUser.role === 'admin' ? ' (Admin)' : ''}`}
               >
-                <User className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                <User className="w-3.5 h-3.5 text-brand-600 dark:text-brand-400 shrink-0" />
                 <span className="max-w-[120px] truncate">{currentUser.username}</span>
                 {currentUser.role === 'admin' && pendingApprovalCount > 0 && (
                   <span className="px-1.5 py-0.2 rounded-full bg-amber-500 text-white text-[10px] font-black leading-tight">
                     {pendingApprovalCount}
                   </span>
                 )}
-                <ChevronDown className={`w-3.5 h-3.5 text-indigo-500 transition-transform duration-150 ${userMenuOpen ? 'rotate-180' : ''}`} />
+                <ChevronDown className={`w-3.5 h-3.5 text-brand-500 transition-transform duration-150 ${userMenuOpen ? 'rotate-180' : ''}`} />
               </button>
 
               {userMenuOpen && (

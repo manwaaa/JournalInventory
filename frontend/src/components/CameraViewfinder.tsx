@@ -366,22 +366,22 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           )}
 
           {stationRole === 'box_level' && (
-            <span className="bg-blue-600/90 text-white text-[11px] font-bold px-2.5 py-1 rounded-lg shadow-sm border border-blue-400/40">
+            <span className="bg-brand-600/90 text-white text-[11px] font-bold px-2.5 py-1 rounded-lg shadow-sm border border-brand-400/40">
               📦 PC 1 (Box Only 1-2)
             </span>
           )}
           {stationRole === 'book_level' && (
-            <span className="bg-indigo-600/90 text-white text-[11px] font-bold px-2.5 py-1 rounded-lg shadow-sm border border-indigo-400/40">
+            <span className="bg-brand-600/90 text-white text-[11px] font-bold px-2.5 py-1 rounded-lg shadow-sm border border-brand-400/40">
               📖 PC 2 (Book Only 3-7)
             </span>
           )}
           {stationRole === 'all_in_one' && (
-            <span className="bg-emerald-600/90 text-white text-[11px] font-bold px-2.5 py-1 rounded-lg shadow-sm border border-emerald-400/40">
+            <span className="bg-brand-600/90 text-white text-[11px] font-bold px-2.5 py-1 rounded-lg shadow-sm border border-brand-400/40">
               ⚡ Full Station (1-7)
             </span>
           )}
           {stationRole === 'box_spine' && (
-            <span className="bg-violet-600/90 text-white text-[11px] font-bold px-2.5 py-1 rounded-lg shadow-sm border border-violet-400/40">
+            <span className="bg-brand-600/90 text-white text-[11px] font-bold px-2.5 py-1 rounded-lg shadow-sm border border-brand-400/40">
               📦🔖 Box+Spine (1,2,4)
             </span>
           )}
@@ -1114,7 +1114,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         ) : isBoxStationFinished ? (
           /* Overlay for PC 1 when Box Level (1 & 2) is finished */
           <div className="absolute inset-0 bg-slate-950/85 backdrop-blur-sm z-25 flex flex-col items-center justify-center p-6 text-center animate-fade-in">
-            <div className="w-14 h-14 rounded-2xl bg-gradient-to-tr from-blue-600 to-indigo-500 text-white flex items-center justify-center shadow-xl shadow-blue-500/30 mb-3 animate-bounce">
+            <div className="w-14 h-14 rounded-2xl btn-primary-gradient text-white flex items-center justify-center shadow-xl shadow-brand-500/30 mb-3 animate-bounce">
               <Package className="w-7 h-7" />
             </div>
             <h3 className="text-lg font-extrabold text-white mb-1">
@@ -1180,7 +1180,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         ) : stationRole === 'book_level' && !hasBoxShots && (currentStep === 'CAPTURE_SHOT_1' || currentStep === 'CAPTURE_SHOT_2') ? (
           /* Overlay for PC 2 while waiting for PC 1 to capture Box A & Box B */
           <div className="absolute inset-0 bg-slate-950/80 backdrop-blur-xs z-25 flex flex-col items-center justify-center p-6 text-center animate-fade-in">
-            <div className="w-14 h-14 rounded-2xl bg-gradient-to-tr from-indigo-600 to-blue-500 text-white flex items-center justify-center shadow-xl shadow-indigo-500/30 mb-3 animate-pulse">
+            <div className="w-14 h-14 rounded-2xl btn-primary-gradient text-white flex items-center justify-center shadow-xl shadow-brand-500/30 mb-3 animate-pulse">
               <Package className="w-7 h-7" />
             </div>
             <h3 className="text-lg font-extrabold text-white mb-1">

@@ -111,14 +111,12 @@ export const StepProgressBar: React.FC<StepProgressBarProps> = ({
     <div className="w-full white-card rounded-2xl p-4 space-y-3">
       <div className="flex items-center justify-between px-1">
         <div className="flex items-center space-x-2">
-          <span className={`text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-lg shadow-sm ${
-            isBoxSpine ? 'bg-violet-100 text-violet-800 border border-violet-200' : 'text-brand-700 badge-soft-blue'
-          }`}>
+          <span className="text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-lg shadow-sm text-brand-700 badge-soft-blue">
             {isBoxSpine ? 'Box + Spine Sequence' : 'Verification Sequence'}
           </span>
           {isbn && isbn.match(/_Part(\d+)/i) && (
-            <span className="text-[11px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-lg shadow-sm flex items-center gap-1">
-              <Layers className="w-3 h-3 text-indigo-600" />
+            <span className="text-[11px] font-bold text-brand-700 bg-brand-50 border border-brand-200 px-2 py-0.5 rounded-lg shadow-sm flex items-center gap-1">
+              <Layers className="w-3 h-3 text-brand-600" />
               Part {isbn.match(/_Part(\d+)/i)?.[1]}
             </span>
           )}
@@ -131,7 +129,7 @@ export const StepProgressBar: React.FC<StepProgressBarProps> = ({
           <span className={
             (isBoxSpine ? boxSpineCompletedCount >= 3 : shotsCount >= 7) 
               ? 'text-emerald-600 font-bold' 
-              : isBoxSpine ? 'text-violet-700 font-bold' : 'text-brand-700 font-bold'
+              : 'text-brand-700 font-bold'
           }>
             {isBoxSpine ? `${boxSpineCompletedCount} of 3 Completed` : `${shotsCount} of 7 Completed`}
           </span>
@@ -155,7 +153,7 @@ export const StepProgressBar: React.FC<StepProgressBarProps> = ({
             cardClasses = 'bg-gradient-to-b from-emerald-50/70 to-teal-50/30 border-emerald-200 text-emerald-900 shadow-sm';
           } else if (status === 'current') {
             badgeClasses = 'btn-primary-gradient text-white shadow-md shadow-brand-500/30';
-            cardClasses = 'bg-gradient-to-b from-blue-50 to-indigo-50/60 border-brand-500 ring-2 ring-brand-500/20 text-brand-900 shadow-sm';
+            cardClasses = 'bg-gradient-to-b from-brand-50 to-brand-100/60 border-brand-500 ring-2 ring-brand-500/20 text-brand-900 shadow-sm';
           }
 
           return (

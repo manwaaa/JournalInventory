@@ -5,7 +5,7 @@
 @layer base {
   :root,
   [data-client="mustang"] {
-    /* Mustang = BLUE */
+    /* Mustang = ALL BLUE (Premium Multi-Stop Gradient) */
     --brand-50: 239 246 255;
     --brand-100: 219 234 254;
     --brand-200: 191 219 254;
@@ -18,106 +18,106 @@
     --brand-900: 30 58 138;
     --brand-950: 23 37 84;
 
-    --brand-soft: #f0f7ff;
-    --brand-wash: #e0f0fe;
-    --brand-glow: #bfdbfe;
+    --brand-soft: #eff6ff;
+    --brand-wash: #dbeafe;
+    --brand-glow: #93c5fd;
     --brand-primary: #1d4ed8;
 
-    --ambient-base: #f6f9fd;
-    --ambient-spot-1: rgba(218, 236, 255, 0.75);
-    --ambient-spot-2: rgba(224, 242, 254, 0.65);
-    --ambient-spot-3: rgba(219, 234, 254, 0.55);
-    --ambient-grad-1: #f8fbff;
-    --ambient-grad-2: #f1f7fe;
-    --ambient-grad-3: #ebf3fd;
+    --ambient-base: #eff6ff;
+    --ambient-spot-1: rgba(147, 197, 253, 0.45);
+    --ambient-spot-2: rgba(186, 230, 253, 0.55);
+    --ambient-spot-3: rgba(191, 219, 254, 0.5);
+    --ambient-grad-1: #f4f9ff;
+    --ambient-grad-2: #e6f0ff;
+    --ambient-grad-3: #d8e9ff;
 
-    --card-bg-mid: #fafdff;
-    --card-bg-end: #f1f7fe;
-    --card-border: rgba(214, 232, 254, 0.95);
-    --card-shadow: rgba(24, 62, 142, 0.045);
-    --card-shadow-sm: rgba(24, 62, 142, 0.02);
-    --card-shadow-hover: rgba(24, 62, 142, 0.065);
-    --card-shadow-hover-sm: rgba(24, 62, 142, 0.03);
+    --card-bg-mid: #f5f9ff;
+    --card-bg-end: #e8f1ff;
+    --card-border: rgba(147, 197, 253, 0.65);
+    --card-shadow: rgba(29, 78, 216, 0.08);
+    --card-shadow-sm: rgba(29, 78, 216, 0.04);
+    --card-shadow-hover: rgba(29, 78, 216, 0.14);
+    --card-shadow-hover-sm: rgba(29, 78, 216, 0.06);
 
-    --sub-card-end: #f5f9fe;
-    --sub-card-hover-end: #edf5fe;
-    --sub-card-border: rgba(219, 235, 254, 0.9);
-    --sub-card-hover-border: rgba(147, 197, 253, 0.95);
+    --sub-card-end: #eef5ff;
+    --sub-card-hover-end: #dcebff;
+    --sub-card-border: rgba(191, 219, 254, 0.95);
+    --sub-card-hover-border: rgba(96, 165, 250, 0.95);
 
-    --btn-grad-1: #1e40af;
+    --btn-grad-1: #1e3a8a;
     --btn-grad-2: #2563eb;
-    --btn-grad-3: #3b82f6;
-    --btn-grad-hover-1: #1e3a8a;
-    --btn-grad-hover-2: #1e40af;
-    --btn-grad-hover-3: #2563eb;
-    --btn-shadow: rgba(37, 99, 235, 0.32);
-    --btn-shadow-hover: rgba(37, 99, 235, 0.45);
+    --btn-grad-3: #0ea5e9;
+    --btn-grad-hover-1: #172554;
+    --btn-grad-hover-2: #1d4ed8;
+    --btn-grad-hover-3: #0284c7;
+    --btn-shadow: rgba(37, 99, 235, 0.36);
+    --btn-shadow-hover: rgba(29, 78, 216, 0.5);
 
-    --lot-grad-1: #1e3a8a;
+    --lot-grad-1: #172554;
     --lot-grad-2: #1e40af;
     --lot-grad-3: #2563eb;
-    --lot-shadow: rgba(30, 58, 138, 0.22);
+    --lot-shadow: rgba(23, 37, 84, 0.28);
 
     --input-focus: #2563eb;
-    --input-ring: rgba(37, 99, 235, 0.12);
+    --input-ring: rgba(37, 99, 235, 0.16);
   }
 
   [data-client="jaguar"] {
-    /* Jaguar = GREEN */
+    /* Jaguar = ALL GREEN (Premium Multi-Stop Gradient) */
     --brand-50: 240 253 244;
     --brand-100: 220 252 231;
     --brand-200: 187 247 208;
     --brand-300: 134 239 172;
     --brand-400: 74 222 128;
-    --brand-500: 34 197 94;
-    --brand-600: 22 163 74;
-    --brand-700: 21 128 61;
-    --brand-800: 22 101 52;
-    --brand-900: 20 83 45;
-    --brand-950: 5 46 22;
+    --brand-500: 16 185 129;
+    --brand-600: 5 150 105;
+    --brand-700: 4 120 87;
+    --brand-800: 6 95 70;
+    --brand-900: 6 78 59;
+    --brand-950: 2 44 34;
 
-    --brand-soft: #f0fdf4;
-    --brand-wash: #dcfce7;
-    --brand-glow: #bbf7d0;
-    --brand-primary: #15803d;
+    --brand-soft: #ecfdf5;
+    --brand-wash: #d1fae5;
+    --brand-glow: #6ee7b7;
+    --brand-primary: #047857;
 
-    --ambient-base: #f4fbf6;
-    --ambient-spot-1: rgba(209, 250, 229, 0.75);
-    --ambient-spot-2: rgba(220, 252, 231, 0.7);
-    --ambient-spot-3: rgba(187, 247, 208, 0.55);
-    --ambient-grad-1: #f6fef9;
-    --ambient-grad-2: #edfbf2;
-    --ambient-grad-3: #e3f7eb;
+    --ambient-base: #ecfdf5;
+    --ambient-spot-1: rgba(110, 231, 183, 0.42);
+    --ambient-spot-2: rgba(167, 243, 208, 0.52);
+    --ambient-spot-3: rgba(134, 239, 172, 0.42);
+    --ambient-grad-1: #f2fef8;
+    --ambient-grad-2: #e3faee;
+    --ambient-grad-3: #d2f6e4;
 
-    --card-bg-mid: #f7fef9;
-    --card-bg-end: #ecfdf3;
-    --card-border: rgba(187, 247, 208, 0.95);
-    --card-shadow: rgba(21, 128, 61, 0.055);
-    --card-shadow-sm: rgba(21, 128, 61, 0.025);
-    --card-shadow-hover: rgba(21, 128, 61, 0.085);
-    --card-shadow-hover-sm: rgba(21, 128, 61, 0.04);
+    --card-bg-mid: #f2fdf7;
+    --card-bg-end: #e2faee;
+    --card-border: rgba(110, 231, 183, 0.7);
+    --card-shadow: rgba(5, 150, 105, 0.08);
+    --card-shadow-sm: rgba(5, 150, 105, 0.04);
+    --card-shadow-hover: rgba(4, 120, 87, 0.14);
+    --card-shadow-hover-sm: rgba(4, 120, 87, 0.06);
 
-    --sub-card-end: #f0fdf4;
-    --sub-card-hover-end: #e2fae9;
-    --sub-card-border: rgba(187, 247, 208, 0.9);
-    --sub-card-hover-border: rgba(134, 239, 172, 0.95);
+    --sub-card-end: #eafdf3;
+    --sub-card-hover-end: #d5f9e6;
+    --sub-card-border: rgba(167, 243, 208, 0.95);
+    --sub-card-hover-border: rgba(52, 211, 153, 0.95);
 
-    --btn-grad-1: #166534;
-    --btn-grad-2: #16a34a;
+    --btn-grad-1: #064e3b;
+    --btn-grad-2: #059669;
     --btn-grad-3: #22c55e;
-    --btn-grad-hover-1: #14532d;
-    --btn-grad-hover-2: #166534;
+    --btn-grad-hover-1: #022c22;
+    --btn-grad-hover-2: #047857;
     --btn-grad-hover-3: #16a34a;
-    --btn-shadow: rgba(22, 163, 74, 0.32);
-    --btn-shadow-hover: rgba(22, 163, 74, 0.45);
+    --btn-shadow: rgba(5, 150, 105, 0.36);
+    --btn-shadow-hover: rgba(4, 120, 87, 0.5);
 
-    --lot-grad-1: #14532d;
-    --lot-grad-2: #166534;
+    --lot-grad-1: #022c22;
+    --lot-grad-2: #065f46;
     --lot-grad-3: #16a34a;
-    --lot-shadow: rgba(20, 83, 45, 0.24);
+    --lot-shadow: rgba(6, 78, 59, 0.28);
 
-    --input-focus: #16a34a;
-    --input-ring: rgba(22, 163, 74, 0.14);
+    --input-focus: #059669;
+    --input-ring: rgba(5, 150, 105, 0.18);
   }
 }
 
@@ -272,11 +272,134 @@
 }
 
 /* =====================================================================
-   Dynamic Project Theme Overrides (Mustang = Blue, Jaguar = Green)
-   When Jaguar is active in TopNav, shift all UI blue/indigo/purple/sky
-   accents to crisp green while keeping data-specific .keep-mustang-blue
-   badges blue and semantic status colors (red/amber/rose/slate) intact.
+   Dynamic Project Theme Overrides (Mustang = ALL BLUE, Jaguar = ALL GREEN)
+   Unifies UI accent palettes (indigo/purple/violet/sky/teal/blue) into
+   the active project's premium gradient while preserving data-specific
+   .keep-mustang-blue badges and semantic error/warning colors (red/rose/amber).
    ===================================================================== */
+[data-client="mustang"] .bg-indigo-50:not(.keep-jaguar-green),
+[data-client="mustang"] .bg-purple-50:not(.keep-jaguar-green),
+[data-client="mustang"] .bg-violet-50:not(.keep-jaguar-green),
+[data-client="mustang"] .bg-sky-50:not(.keep-jaguar-green) {
+  background-color: #eff6ff;
+}
+[data-client="mustang"] .bg-indigo-100:not(.keep-jaguar-green),
+[data-client="mustang"] .bg-purple-100:not(.keep-jaguar-green),
+[data-client="mustang"] .bg-violet-100:not(.keep-jaguar-green),
+[data-client="mustang"] .bg-sky-100:not(.keep-jaguar-green) {
+  background-color: #dbeafe;
+}
+[data-client="mustang"] .bg-indigo-600:not(.keep-jaguar-green),
+[data-client="mustang"] .bg-purple-600:not(.keep-jaguar-green),
+[data-client="mustang"] .bg-violet-600:not(.keep-jaguar-green),
+[data-client="mustang"] .bg-sky-600:not(.keep-jaguar-green),
+[data-client="mustang"] .bg-teal-600:not(.keep-jaguar-green) {
+  background-color: #2563eb;
+}
+[data-client="mustang"] .text-indigo-400:not(.keep-jaguar-green),
+[data-client="mustang"] .text-purple-400:not(.keep-jaguar-green),
+[data-client="mustang"] .text-violet-400:not(.keep-jaguar-green) {
+  color: #60a5fa;
+}
+[data-client="mustang"] .text-indigo-500:not(.keep-jaguar-green),
+[data-client="mustang"] .text-purple-500:not(.keep-jaguar-green),
+[data-client="mustang"] .text-violet-500:not(.keep-jaguar-green) {
+  color: #3b82f6;
+}
+[data-client="mustang"] .text-indigo-600:not(.keep-jaguar-green),
+[data-client="mustang"] .text-purple-600:not(.keep-jaguar-green),
+[data-client="mustang"] .text-violet-600:not(.keep-jaguar-green),
+[data-client="mustang"] .text-sky-600:not(.keep-jaguar-green) {
+  color: #2563eb;
+}
+[data-client="mustang"] .text-indigo-700:not(.keep-jaguar-green),
+[data-client="mustang"] .text-purple-700:not(.keep-jaguar-green),
+[data-client="mustang"] .text-violet-700:not(.keep-jaguar-green),
+[data-client="mustang"] .text-sky-700:not(.keep-jaguar-green) {
+  color: #1d4ed8;
+}
+[data-client="mustang"] .text-indigo-800:not(.keep-jaguar-green),
+[data-client="mustang"] .text-purple-800:not(.keep-jaguar-green),
+[data-client="mustang"] .text-violet-800:not(.keep-jaguar-green) {
+  color: #1e40af;
+}
+[data-client="mustang"] .text-indigo-900:not(.keep-jaguar-green),
+[data-client="mustang"] .text-purple-900:not(.keep-jaguar-green) {
+  color: #1e3a8a;
+}
+[data-client="mustang"] .border-indigo-100,
+[data-client="mustang"] .border-purple-100,
+[data-client="mustang"] .border-violet-100 {
+  border-color: #dbeafe;
+}
+[data-client="mustang"] .border-indigo-200,
+[data-client="mustang"] .border-purple-200,
+[data-client="mustang"] .border-violet-200,
+[data-client="mustang"] .border-sky-200 {
+  border-color: #bfdbfe;
+}
+[data-client="mustang"] .border-indigo-300,
+[data-client="mustang"] .border-purple-300,
+[data-client="mustang"] .border-violet-300,
+[data-client="mustang"] .border-sky-300 {
+  border-color: #93c5fd;
+}
+[data-client="mustang"] .from-indigo-600,
+[data-client="mustang"] .from-purple-600,
+[data-client="mustang"] .from-violet-600 {
+  --tw-gradient-from: #1e3a8a var(--tw-gradient-from-position);
+  --tw-gradient-to: rgb(30 58 138 / 0) var(--tw-gradient-to-position);
+  --tw-gradient-stops: var(--tw-gradient-from), var(--tw-gradient-to);
+}
+[data-client="mustang"] .to-indigo-600,
+[data-client="mustang"] .to-indigo-700,
+[data-client="mustang"] .to-purple-600,
+[data-client="mustang"] .to-purple-700 {
+  --tw-gradient-to: #0ea5e9 var(--tw-gradient-to-position);
+}
+
+/* Guarantee brand-* classes switch even on HMR without full Tailwind config reload */
+[data-client="jaguar"] .text-brand-400 { color: #34d399; }
+[data-client="jaguar"] .text-brand-500 { color: #10b981; }
+[data-client="jaguar"] .text-brand-600 { color: #059669; }
+[data-client="jaguar"] .text-brand-700 { color: #047857; }
+[data-client="jaguar"] .text-brand-800 { color: #065f46; }
+[data-client="jaguar"] .text-brand-900 { color: #064e3b; }
+[data-client="jaguar"] .bg-brand-50 { background-color: #ecfdf5; }
+[data-client="jaguar"] .bg-brand-100 { background-color: #d1fae5; }
+[data-client="jaguar"] .bg-brand-500 { background-color: #10b981; }
+[data-client="jaguar"] .bg-brand-600 { background-color: #059669; }
+[data-client="jaguar"] .bg-brand-600\/90 { background-color: rgba(5, 150, 105, 0.9); }
+[data-client="jaguar"] .bg-brand-700 { background-color: #047857; }
+[data-client="jaguar"] .border-brand-100 { border-color: #d1fae5; }
+[data-client="jaguar"] .border-brand-200 { border-color: #a7f3d0; }
+[data-client="jaguar"] .border-brand-200\/80 { border-color: rgba(167, 243, 208, 0.8); }
+[data-client="jaguar"] .border-brand-300 { border-color: #6ee7b7; }
+[data-client="jaguar"] .border-brand-400\/40 { border-color: rgba(52, 211, 153, 0.4); }
+[data-client="jaguar"] .border-brand-500 { border-color: #10b981; }
+
+[data-client="jaguar"] .bg-blue-600\/90:not(.keep-mustang-blue),
+[data-client="jaguar"] .bg-indigo-600\/90:not(.keep-mustang-blue),
+[data-client="jaguar"] .bg-violet-600\/90:not(.keep-mustang-blue) {
+  background-color: rgba(5, 150, 105, 0.9);
+}
+[data-client="jaguar"] .border-blue-400\/40:not(.keep-mustang-blue),
+[data-client="jaguar"] .border-indigo-400\/40:not(.keep-mustang-blue),
+[data-client="jaguar"] .border-violet-400\/40:not(.keep-mustang-blue) {
+  border-color: rgba(52, 211, 153, 0.4);
+}
+[data-client="jaguar"] .bg-blue-50\/60:not(.keep-mustang-blue),
+[data-client="jaguar"] .bg-blue-50\/70:not(.keep-mustang-blue),
+[data-client="jaguar"] .bg-blue-50\/80:not(.keep-mustang-blue),
+[data-client="jaguar"] .bg-blue-50\/40:not(.keep-mustang-blue) {
+  background-color: rgba(236, 253, 245, 0.8);
+}
+[data-client="jaguar"] .border-blue-100\/90:not(.keep-mustang-blue),
+[data-client="jaguar"] .border-blue-200\/80:not(.keep-mustang-blue),
+[data-client="jaguar"] .border-blue-200\/60:not(.keep-mustang-blue) {
+  border-color: rgba(167, 243, 208, 0.8);
+}
+
 [data-client="jaguar"] .bg-blue-50:not(.keep-mustang-blue),
 [data-client="jaguar"] .bg-indigo-50:not(.keep-mustang-blue),
 [data-client="jaguar"] .bg-sky-50:not(.keep-mustang-blue),
@@ -433,7 +556,22 @@
 .dark[data-client="jaguar"] .border-indigo-800:not(.keep-mustang-blue),
 .dark[data-client="jaguar"] .border-purple-800:not(.keep-mustang-blue),
 .dark[data-client="jaguar"] .border-violet-800:not(.keep-mustang-blue) {
-  border-color: #166534;
+  border-color: #065f46;
+}
+.dark[data-client="mustang"] .bg-indigo-950\/60,
+.dark[data-client="mustang"] .bg-purple-950\/60,
+.dark[data-client="mustang"] .bg-violet-950\/60 {
+  background-color: rgba(23, 37, 84, 0.65);
+}
+.dark[data-client="mustang"] .text-indigo-300:not(.keep-jaguar-green),
+.dark[data-client="mustang"] .text-purple-300:not(.keep-jaguar-green),
+.dark[data-client="mustang"] .text-violet-300:not(.keep-jaguar-green) {
+  color: #93c5fd;
+}
+.dark[data-client="mustang"] .border-indigo-800,
+.dark[data-client="mustang"] .border-purple-800,
+.dark[data-client="mustang"] .border-violet-800 {
+  border-color: #1e40af;
 }
 
 /* Custom smooth scrollbar */

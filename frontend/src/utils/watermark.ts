@@ -6,6 +6,8 @@ export interface WatermarkOptions {
   username?: string;
   stationName?: string;
   shotLabel?: string;
+  date?: string;
+  time?: string;
   timestamp?: string;
 }
 
@@ -16,13 +18,29 @@ export function drawAuditWatermark(
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
 
+  const now = new Date();
   const {
     isbn,
     username = '',
     stationName = 'Station-01',
     shotLabel = '',
-    timestamp = new Date().toLocaleString()
+    date,
+    time,
+    timestamp
   } = options;
+
+  let resolvedDate = date?.trim() || '';
+  let resolvedTime = time?.trim() || '';
+  if (!resolvedDate || !resolvedTime) {
+    if (timestamp && timestamp.includes(',')) {
+      const [tsDate, ...tsTimeParts] = timestamp.split(',');
+      if (!resolvedDate) resolvedDate = tsDate.trim();
+      if (!resolvedTime) resolvedTime = tsTimeParts.join(',').trim();
+    } else {
+      if (!resolvedDate) resolvedDate = now.toLocaleDateString();
+      if (!resolvedTime) resolvedTime = now.toLocaleTimeString();
+    }
+  }
 
   ctx.save();
 
@@ -31,13 +49,17 @@ export function drawAuditWatermark(
   ctx.font = `600 ${baseFontSize}px 'JetBrains Mono', monospace, sans-serif`;
 
   const cleanUser = username && username.trim() ? username.trim() : '';
-  const text = `PROOFAUDIT │ ${isbn} │ ${shotLabel ? shotLabel + ' │ ' : ''}${timestamp} │ ${stationName}${cleanUser ? ' │ ' + cleanUser : ''}`;
+  const parts = [isbn];
+  if (shotLabel) parts.push(shotLabel);
+  parts.push(resolvedDate, resolvedTime, stationName);
+  if (cleanUser) parts.push(cleanUser);
+  const text = parts.join(' | ');
   const textMetrics = ctx.measureText(text);
   const textWidth = textMetrics.width;
   const paddingX = baseFontSize * 0.9;
   const paddingY = baseFontSize * 0.55;
 
-  const boxWidth = textWidth + paddingX * 2;
+  const boxWidth = textWidth + paddingX * 2.2;
   const boxHeight = baseFontSize + paddingY * 2;
 
   // Margin from bottom-left corner

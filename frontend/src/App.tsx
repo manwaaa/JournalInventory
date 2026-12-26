@@ -1454,12 +1454,14 @@ export function App() {
     const shotNumber = parseInt(currentStep.replace('CAPTURE_SHOT_', ''), 10);
     const shotDef = SHOT_DEFINITIONS[shotNumber - 1];
 
+    const now = new Date();
     const watermarkConfig = systemConfig?.watermarkEnabled !== false ? {
       isbn: activeIsbn,
       username: currentUser?.username || '',
       stationName: systemConfig?.watermarkStation || 'Station-01',
-      shotLabel: `Shot ${shotNumber}: ${shotDef.label} (${shotDef.scope === 'box_level' ? 'Box Level' : 'Book Level'})`,
-      timestamp: new Date().toLocaleString()
+      shotLabel: `Shot ${shotNumber}: ${shotDef.label}`,
+      date: now.toLocaleDateString(),
+      time: now.toLocaleTimeString()
     } : null;
 
     setIsCapturing(true);
@@ -2118,38 +2120,22 @@ export function App() {
                 
                 {/* Left: Icon, Title & Details */}
                 <div className="flex items-start space-x-3.5">
-                  <div className={`w-10 h-10 rounded-xl text-white flex items-center justify-center shadow-md shrink-0 mt-0.5 transition-all duration-300 ${
-                    stationRole === 'box_level' 
-                      ? 'bg-gradient-to-br from-blue-600 to-blue-700 shadow-blue-500/25' 
-                      : stationRole === 'book_level'
-                        ? 'bg-gradient-to-br from-indigo-600 to-indigo-700 shadow-indigo-500/25'
-                        : stationRole === 'box_spine'
-                          ? 'bg-gradient-to-br from-violet-600 to-purple-700 shadow-violet-500/25'
-                          : 'bg-gradient-to-br from-emerald-600 to-teal-700 shadow-emerald-500/25'
-                  }`}>
+                  <div className="w-10 h-10 rounded-xl btn-primary-gradient text-white flex items-center justify-center shadow-md shadow-brand-500/25 shrink-0 mt-0.5 transition-all duration-300">
                     {stationRole === 'box_level' ? <Package className="w-5 h-5 animate-pulse" /> : stationRole === 'book_level' ? <Scan className="w-5 h-5 animate-pulse" /> : stationRole === 'box_spine' ? <Package className="w-5 h-5 animate-pulse" /> : <Layers className="w-5 h-5 animate-pulse" />}
                   </div>
                   <div className="space-y-0.5">
                     <div className="flex items-center space-x-2">
-                      <span className="text-[11px] font-bold uppercase tracking-wider text-brand-700 dark:text-blue-400">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-brand-700 dark:text-brand-400">
                         RECEIVING & VERIFICATION
                       </span>
                       <span className={`text-[10px] font-extrabold px-2.5 py-0.5 rounded-full border shadow-xs transition-all duration-300 ${
                         activeClient.toLowerCase() === 'jaguar'
-                          ? 'bg-green-50 dark:bg-green-950/60 text-green-800 dark:text-green-300 border-green-300 dark:border-green-800 ring-2 ring-green-500/10'
-                          : 'bg-blue-50 dark:bg-blue-950/60 text-blue-800 dark:text-blue-300 border-blue-300 dark:border-blue-800 ring-2 ring-blue-500/10 keep-mustang-blue'
+                          ? 'bg-gradient-to-r from-emerald-50 to-green-100 dark:bg-green-950/60 text-green-800 dark:text-green-300 border-green-300 dark:border-green-800 ring-2 ring-green-500/15 keep-jaguar-green'
+                          : 'bg-gradient-to-r from-blue-50 to-sky-100 dark:bg-blue-950/60 text-blue-800 dark:text-blue-300 border-blue-300 dark:border-blue-800 ring-2 ring-blue-500/15 keep-mustang-blue'
                       }`}>
                         {activeClient.toLowerCase() === 'jaguar' ? '🐆 Client: Jaguar' : '🐎 Client: Mustang'}
                       </span>
-                      <span className={`text-[10px] font-extrabold px-2.5 py-0.5 rounded-full border shadow-xs transition-all duration-300 ${
-                        stationRole === 'box_level' 
-                          ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-800 dark:text-blue-300 border-blue-300 dark:border-blue-800 ring-2 ring-blue-500/10'
-                          : stationRole === 'book_level'
-                            ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-800 dark:text-indigo-300 border-indigo-300 dark:border-indigo-800 ring-2 ring-indigo-500/10'
-                            : stationRole === 'box_spine'
-                              ? 'bg-violet-50 dark:bg-violet-950/60 text-violet-800 dark:text-violet-300 border-violet-300 dark:border-violet-800 ring-2 ring-violet-500/10'
-                              : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800 ring-2 ring-emerald-500/10'
-                      }`}>
+                      <span className="text-[10px] font-extrabold px-2.5 py-0.5 rounded-full border shadow-xs transition-all duration-300 bg-brand-50 dark:bg-brand-950/60 text-brand-800 dark:text-brand-300 border-brand-300 dark:border-brand-800 ring-2 ring-brand-500/10">
                         {stationRole === 'box_level'
                           ? `📦 ${systemConfig?.stationName || 'Box Station'} (Box A & B: Shots 1-2)`
                           : stationRole === 'book_level'

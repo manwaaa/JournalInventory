@@ -6455,7 +6455,10 @@ app.get('/api/s3/explorer/item-live', async (req, res) => {
   }
 });
 
-// 4. Image Proxy & Direct Streamer (100% S3-Authoritative with ETag-Versioned Cache for Instant Retake Sync)
+// 4. Image Proxy & Direct Streamer (100% S3-Authoritative with ETag-Versioned Full + Thumbnail Cache)
+const inFlightS3ImageFetches = new Map();
+const S3_IMAGE_CACHE_DIR = path.join(__dirname, 'data', 's3_image_cache');
+
 app.get('/api/s3/image-proxy', async (req, res) => {
   try {
     let key = req.query.key;
@@ -6468,24 +6471,58 @@ app.get('/api/s3/image-proxy', async (req, res) => {
     const filename = path.basename(key);
     const versionTag = String(req.query.v || req.query.etag || '').replace(/[^a-zA-Z0-9._-]/g, '');
     const forceLive = req.query.live === '1' || req.query.live === 'true';
+    const wantThumb = req.query.thumb === '1' || req.query.thumb === 'true';
 
-    // Always disable stale browser caching so S3 Browser retakes appear immediately
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-    res.setHeader('Pragma', 'no-cache');
-    res.setHeader('Expires', '0');
-
-    // 1. ETag-versioned disk cache (only hits if S3's exact ETag matches — automatically misses on any S3 Browser retake!)
-    const cacheDir = path.join(__dirname, 'data', 's3_image_cache');
-    const safeBaseKey = `${bucket}_${key}`.replace(/[^a-zA-Z0-9._-]/g, '_');
-    const versionedCachePath = versionTag
-      ? path.join(cacheDir, `${safeBaseKey}__${versionTag}`)
-      : null;
-
-    if (!forceLive && versionedCachePath && fs.existsSync(versionedCachePath) && isValidImageFile(versionedCachePath)) {
-      return res.sendFile(versionedCachePath);
+    // When an ETag/version tag is supplied, browser caching is safe and instant (any S3 retake produces a new ETag URL)
+    if (!forceLive && versionTag) {
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.setHeader('ETag', `"${versionTag}${wantThumb ? '-t' : ''}"`);
+    } else {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
     }
 
-    // 2. Optional redirect mode if explicitly requested (?redirect=true)
+    const defaultContentType = filename.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg';
+    const safeBaseKey = `${bucket}_${key}`.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const versionedCachePath = versionTag
+      ? path.join(S3_IMAGE_CACHE_DIR, `${safeBaseKey}__${versionTag}`)
+      : null;
+    const versionedThumbPath = versionTag
+      ? path.join(S3_IMAGE_CACHE_DIR, `${safeBaseKey}__${versionTag}__thumb.jpg`)
+      : null;
+
+    // 1. Fast path: ETag-versioned thumbnail cache hit
+    if (!forceLive && wantThumb && versionedThumbPath && fs.existsSync(versionedThumbPath) && isValidImageFile(versionedThumbPath)) {
+      res.setHeader('Content-Type', 'image/jpeg');
+      return res.sendFile(versionedThumbPath);
+    }
+
+    // 2. Fast path: ETag-versioned full image cache hit (also generates thumb on-the-fly if requested)
+    if (!forceLive && versionedCachePath && fs.existsSync(versionedCachePath) && isValidImageFile(versionedCachePath)) {
+      if (!wantThumb) {
+        res.setHeader('Content-Type', defaultContentType);
+        return res.sendFile(versionedCachePath);
+      }
+      try {
+        const thumbBuf = await sharp(versionedCachePath)
+          .rotate()
+          .resize({ width: 360, height: 360, fit: 'inside', withoutEnlargement: true })
+          .jpeg({ quality: 78, mozjpeg: true })
+          .toBuffer();
+        fs.ensureDir(S3_IMAGE_CACHE_DIR).then(() => {
+          fs.writeFile(versionedThumbPath, thumbBuf).catch(() => {});
+        }).catch(() => {});
+        res.setHeader('Content-Type', 'image/jpeg');
+        res.setHeader('Content-Length', thumbBuf.length);
+        return res.send(thumbBuf);
+      } catch (e) {
+        res.setHeader('Content-Type', defaultContentType);
+        return res.sendFile(versionedCachePath);
+      }
+    }
+
+    // 3. Optional redirect mode if explicitly requested (?redirect=true)
     if (req.query.redirect === 'true') {
       const eff = getEffectiveS3Config({}, client);
       const s3 = getS3Client(eff);
@@ -6498,44 +6535,75 @@ app.get('/api/s3/image-proxy', async (req, res) => {
       }
     }
 
-    // 3. Stream directly from AWS S3 (100% live source of truth — reflects S3 Browser retakes immediately)
-    const eff = getEffectiveS3Config({}, client);
-    const s3 = getS3Client(eff);
-    if (!s3 || !eff.isConfigured) {
-      return res.status(503).send('S3 credentials not configured for client: ' + client);
+    // 4. Fetch from AWS S3 with in-flight deduplication (avoids duplicate downloads for grid + lightbox + filmstrip)
+    const dedupeKey = `${bucket}|${key}|${versionTag}|${forceLive ? '1' : '0'}`;
+    let fetchPromise = inFlightS3ImageFetches.get(dedupeKey);
+    if (!fetchPromise) {
+      fetchPromise = (async () => {
+        const eff = getEffectiveS3Config({}, client);
+        const s3 = getS3Client(eff);
+        if (!s3 || !eff.isConfigured) {
+          const err = new Error('S3 credentials not configured for client: ' + client);
+          err.statusCode = 503;
+          throw err;
+        }
+        const s3Obj = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+        if (!s3Obj || !s3Obj.Body) {
+          const err = new Error('Image object body not available from S3');
+          err.statusCode = 404;
+          throw err;
+        }
+        const bytes = await s3Obj.Body.transformToByteArray();
+        const buffer = Buffer.from(bytes);
+        const liveEtag = (s3Obj.ETag || '').replace(/[^a-zA-Z0-9._-]/g, '');
+        const contentType = s3Obj.ContentType || defaultContentType;
+
+        const targetCachePath = liveEtag
+          ? path.join(S3_IMAGE_CACHE_DIR, `${safeBaseKey}__${liveEtag}`)
+          : versionedCachePath;
+        if (targetCachePath) {
+          fs.ensureDir(S3_IMAGE_CACHE_DIR).then(() => {
+            fs.writeFile(targetCachePath, buffer).catch(() => {});
+          }).catch(() => {});
+        }
+        return { buffer, liveEtag, contentType };
+      })().finally(() => {
+        inFlightS3ImageFetches.delete(dedupeKey);
+      });
+      inFlightS3ImageFetches.set(dedupeKey, fetchPromise);
     }
 
-    const s3Obj = await s3.send(new GetObjectCommand({
-      Bucket: bucket,
-      Key: key
-    }));
+    const { buffer, liveEtag, contentType } = await fetchPromise;
 
-    if (!s3Obj || !s3Obj.Body) {
-      return res.status(404).send('Image object body not available from S3');
+    if (wantThumb) {
+      try {
+        const thumbBuf = await sharp(buffer)
+          .rotate()
+          .resize({ width: 360, height: 360, fit: 'inside', withoutEnlargement: true })
+          .jpeg({ quality: 78, mozjpeg: true })
+          .toBuffer();
+        const targetThumbPath = liveEtag
+          ? path.join(S3_IMAGE_CACHE_DIR, `${safeBaseKey}__${liveEtag}__thumb.jpg`)
+          : versionedThumbPath;
+        if (targetThumbPath) {
+          fs.ensureDir(S3_IMAGE_CACHE_DIR).then(() => {
+            fs.writeFile(targetThumbPath, thumbBuf).catch(() => {});
+          }).catch(() => {});
+        }
+        res.setHeader('Content-Type', 'image/jpeg');
+        if (liveEtag) res.setHeader('ETag', `"${liveEtag}-t"`);
+        res.setHeader('Content-Length', thumbBuf.length);
+        return res.send(thumbBuf);
+      } catch (e) {}
     }
 
-    const bytes = await s3Obj.Body.transformToByteArray();
-    const buffer = Buffer.from(bytes);
-    const liveEtag = (s3Obj.ETag || '').replace(/[^a-zA-Z0-9._-]/g, '');
-
-    // Save to ETag-versioned cache asynchronously so repeated views of the SAME unchanged ETag are instant
-    const targetCachePath = liveEtag
-      ? path.join(cacheDir, `${safeBaseKey}__${liveEtag}`)
-      : versionedCachePath;
-    if (targetCachePath) {
-      fs.ensureDir(cacheDir).then(() => {
-        fs.writeFile(targetCachePath, buffer).catch(() => {});
-      }).catch(() => {});
-    }
-
-    const contentType = s3Obj.ContentType || (filename.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg');
     res.setHeader('Content-Type', contentType);
     if (liveEtag) res.setHeader('ETag', `"${liveEtag}"`);
     res.setHeader('Content-Length', buffer.length);
     return res.send(buffer);
   } catch (err) {
     console.error('[S3 Image Proxy Error]:', err.message);
-    res.status(500).send('Could not fetch S3 image: ' + err.message);
+    res.status(err.statusCode || 500).send('Could not fetch S3 image: ' + err.message);
   }
 });
 

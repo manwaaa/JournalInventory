@@ -340,7 +340,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onClick={() => handleClientTabChange('Jaguar')}
                 className={`flex items-center justify-center space-x-2 py-2.5 px-3 rounded-xl text-xs font-bold transition-all cursor-pointer border ${
                   selectedClient === 'Jaguar'
-                    ? 'bg-gradient-to-r from-emerald-600 to-green-600 text-white shadow-md shadow-green-500/25 border-green-600 scale-[1.01]'
+                    ? 'bg-gradient-to-r from-emerald-800 via-emerald-600 to-green-500 text-white shadow-md shadow-emerald-500/30 border-emerald-600 scale-[1.01] keep-jaguar-green'
                     : 'bg-white dark:bg-slate-700 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-600 hover:bg-green-50/50'
                 }`}
               >

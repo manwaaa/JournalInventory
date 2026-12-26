@@ -320,18 +320,24 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
       const res = await fetch(url, { cache: 'no-store' });
       if (res.ok) {
         const live = await res.json();
-        const updated: S3JournalItem = {
-          ...item,
-          parts: live.parts ?? item.parts,
-          shots: live.shots ?? item.shots,
-          allImagesComplete: live.allImagesComplete ?? item.allImagesComplete,
-          allPartsComplete: live.allPartsComplete ?? item.allPartsComplete,
-          fileCount: live.fileCount ?? item.fileCount,
-          files: live.files ?? item.files
-        };
-        setInspectModalItem(prev => (prev && prev.isbn === item.isbn ? updated : prev));
-        setItems(prev => prev.map(row => (row.isbn === item.isbn ? updated : row)));
-        setRefreshNonce(Date.now());
+        const prevSig = (item.files || []).map(f => `${f.key}:${f.etag || ''}:${f.size}`).join('|');
+        const nextFiles = live.files ?? item.files;
+        const nextSig = (nextFiles || []).map((f: any) => `${f.key}:${f.etag || ''}:${f.size}`).join('|');
+        const changed = prevSig !== nextSig || live.allImagesComplete !== item.allImagesComplete || live.fileCount !== item.fileCount;
+        if (changed) {
+          const updated: S3JournalItem = {
+            ...item,
+            parts: live.parts ?? item.parts,
+            shots: live.shots ?? item.shots,
+            allImagesComplete: live.allImagesComplete ?? item.allImagesComplete,
+            allPartsComplete: live.allPartsComplete ?? item.allPartsComplete,
+            fileCount: live.fileCount ?? item.fileCount,
+            files: nextFiles
+          };
+          setInspectModalItem(prev => (prev && prev.isbn === item.isbn ? updated : prev));
+          setItems(prev => prev.map(row => (row.isbn === item.isbn ? updated : row)));
+          setRefreshNonce(Date.now());
+        }
       }
     } catch (err) {
       console.error('[S3 Explorer] Live item sync error:', err);
@@ -345,10 +351,159 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
     void syncLiveJournalItem(item);
   };
 
-  const buildProxyUrl = (f: { key: string; etag?: string; lastModified?: string }) => {
+  const buildProxyUrl = (f: { key: string; etag?: string; lastModified?: string }, thumb = false) => {
     const ver = f.etag || f.lastModified || String(refreshNonce);
-    return `/api/s3/image-proxy?bucket=${encodeURIComponent(activeBucket)}&key=${encodeURIComponent(f.key)}&v=${encodeURIComponent(ver)}`;
+    return `/api/s3/image-proxy?bucket=${encodeURIComponent(activeBucket)}&key=${encodeURIComponent(f.key)}&v=${encodeURIComponent(ver)}${thumb ? '&thumb=1' : ''}`;
   };
+
+  // Preload adjacent HD images in background when lightbox is open so Next/Prev navigation is instantaneous
+  useEffect(() => {
+    if (lightboxIndex === null || imageFiles.length <= 1) return;
+    const prevIdx = lightboxIndex > 0 ? lightboxIndex - 1 : imageFiles.length - 1;
+    const nextIdx = lightboxIndex < imageFiles.length - 1 ? lightboxIndex + 1 : 0;
+    const preload = (idx: number) => {
+      const f = imageFiles[idx];
+      if (!f) return;
+      const img = new Image();
+      img.decoding = 'async';
+      img.src = buildProxyUrl(f, false);
+    };
+    preload(nextIdx);
+    if (prevIdx !== nextIdx) preload(prevIdx);
+  }, [lightboxIndex, imageFiles, activeBucket, refreshNonce]);
+
+  // Memoize the heavy table rows so zooming/panning/navigating the Lightbox NEVER re-renders 1,000 rows
+  const tableRows = useMemo(() => {
+    return items.map((it, idx) => {
+      const rowNum = (page - 1) * pageSize + idx + 1;
+      const isSelected = selectedIsbns.has(it.isbn);
+      return (
+        <tr
+          key={it.isbn}
+          onClick={() => openInspectModal(it)}
+          title="Click row to inspect S3 images"
+          className={`${isSelected ? 'bg-blue-50/70 dark:bg-blue-950/40' : 'hover:bg-blue-50/40 dark:hover:bg-slate-800/40'} transition-colors cursor-pointer`}
+        >
+          <td className="py-2.5 px-3" onClick={(e) => e.stopPropagation()}>
+            <input
+              type="checkbox"
+              checked={isSelected}
+              onChange={() => toggleSelectedIsbn(it.isbn)}
+              className="w-3.5 h-3.5 rounded border-slate-300 text-brand-600 focus:ring-brand-500 cursor-pointer"
+              aria-label={`Select ${it.isbn}`}
+            />
+          </td>
+          <td className="py-2.5 px-3 text-slate-400 font-mono text-[11px]">{rowNum}</td>
+          <td className="py-2.5 px-3 font-mono font-bold text-brand-700 dark:text-blue-400">
+            <div className="flex items-center space-x-1.5">
+              <Folder className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+              <span>{it.isbn}/</span>
+            </div>
+          </td>
+          <td className="py-2.5 px-3 font-semibold text-slate-700 dark:text-slate-300">
+            {it.boxNo}
+          </td>
+          <td className="py-2.5 px-3 max-w-[220px] truncate font-medium text-slate-900 dark:text-white" title={it.journalName}>
+            {it.journalName}
+          </td>
+          <td className="py-2.5 px-3 max-w-[140px] truncate text-slate-500" title={it.publisher}>
+            {it.publisher}
+          </td>
+          <td className="py-2.5 px-2 text-slate-600 dark:text-slate-400">{it.volume || '-'}</td>
+          <td className="py-2.5 px-2 text-slate-600 dark:text-slate-400">{it.issues || '-'}</td>
+          <td className="py-2.5 px-2 text-slate-600 dark:text-slate-400">{it.publicationYear || '-'}</td>
+          <td className="py-2.5 px-2 font-bold text-center">
+            {it.parts > 1 ? (
+              <span className="inline-block px-2 py-0.5 rounded-md text-[11px] font-black bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300 border border-blue-300 dark:border-blue-700 shadow-sm" title={`Genuine Multi-Part Book: ${it.parts} Parts`}>
+                {it.parts}
+              </span>
+            ) : (
+              <span className="text-slate-500 font-semibold">1</span>
+            )}
+          </td>
+          <td className="py-2.5 px-2 text-center">
+            <span className={`inline-block px-1.5 py-0.5 rounded font-extrabold text-[10px] ${it.shots.frontCover ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300' : 'bg-rose-100 text-rose-800'}`}>
+              {it.shots.frontCover ? 'Y' : 'N'}
+            </span>
+          </td>
+          <td className="py-2.5 px-2 text-center">
+            <span className={`inline-block px-1.5 py-0.5 rounded font-extrabold text-[10px] ${it.shots.backCover ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300' : 'bg-rose-100 text-rose-800'}`}>
+              {it.shots.backCover ? 'Y' : 'N'}
+            </span>
+          </td>
+          <td className="py-2.5 px-2 text-center">
+            <span className={`inline-block px-1.5 py-0.5 rounded font-extrabold text-[10px] ${it.shots.titlePage ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300' : 'bg-rose-100 text-rose-800'}`}>
+              {it.shots.titlePage ? 'Y' : 'N'}
+            </span>
+          </td>
+          <td className="py-2.5 px-2 text-center">
+            <span className={`inline-block px-1.5 py-0.5 rounded font-extrabold text-[10px] ${it.shots.spine ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300' : 'bg-rose-100 text-rose-800'}`}>
+              {it.shots.spine ? 'Y' : 'N'}
+            </span>
+          </td>
+          <td className="py-2.5 px-2 text-center">
+            <span className={`inline-block px-1.5 py-0.5 rounded font-extrabold text-[10px] ${it.shots.editionNotice ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300' : 'bg-rose-100 text-rose-800'}`}>
+              {it.shots.editionNotice ? 'Y' : 'N'}
+            </span>
+          </td>
+          <td className="py-2.5 px-2 text-center">
+            <span className={`inline-block px-1.5 py-0.5 rounded font-extrabold text-[10px] ${it.shots.boxA ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300' : 'bg-rose-100 text-rose-800'}`}>
+              {it.shots.boxA ? 'Y' : 'N'}
+            </span>
+          </td>
+          <td className="py-2.5 px-2 text-center">
+            <span className={`inline-block px-1.5 py-0.5 rounded font-extrabold text-[10px] ${it.shots.boxB ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300' : 'bg-rose-100 text-rose-800'}`}>
+              {it.shots.boxB ? 'Y' : 'N'}
+            </span>
+          </td>
+          <td className="py-2.5 px-3 text-center">
+            {it.inspection ? (
+              <span
+                title={`DB Physical Inspection (${it.inspection.checklistPassCount}/12): ${it.inspection.finalDisposition}${it.inspection.phRemarks ? ` — ${it.inspection.phRemarks}` : ''}`}
+                className={`inline-flex items-center space-x-1 px-2.5 py-1 rounded-full text-[11px] font-extrabold border ${
+                  it.inspection.releaseForScanning
+                    ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/80 dark:text-emerald-300 border-emerald-300/60 dark:border-emerald-800'
+                    : 'bg-amber-100 text-amber-800 dark:bg-amber-950/80 dark:text-amber-300 border-amber-300/60 dark:border-amber-800'
+                }`}
+              >
+                {it.inspection.releaseForScanning ? (
+                  <CheckCircle2 className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                ) : (
+                  <AlertCircle className="w-3 h-3 text-amber-600 dark:text-amber-400" />
+                )}
+                <span className="truncate max-w-[140px]">{it.inspection.finalDisposition}</span>
+              </span>
+            ) : it.allImagesComplete ? (
+              <span className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-full text-[11px] font-extrabold bg-emerald-100 text-emerald-800 dark:bg-emerald-950/80 dark:text-emerald-300 border border-emerald-300/60 dark:border-emerald-800">
+                <CheckCircle2 className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                <span>Ok For Scanning</span>
+              </span>
+            ) : (
+              <span className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-full text-[11px] font-extrabold bg-rose-100 text-rose-800 dark:bg-rose-950/80 dark:text-rose-300 border border-rose-300/60 dark:border-rose-800">
+                <AlertCircle className="w-3 h-3 text-rose-600 dark:text-rose-400" />
+                <span>Incomplete ({it.fileCount}/{it.parts > 1 ? (2 + it.parts * 5) : 7})</span>
+              </span>
+            )}
+          </td>
+          <td className="py-2.5 px-3 font-mono text-[11px] text-slate-500 max-w-[200px] truncate">
+            <div className="flex items-center space-x-1.5">
+              <span className="truncate">{it.s3Path}</span>
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  copyToClipboard(it.s3Path, it.isbn);
+                }}
+                title="Copy S3 Path"
+                className="text-slate-400 hover:text-slate-700 dark:hover:text-white"
+              >
+                {copiedKey === it.isbn ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+              </button>
+            </div>
+          </td>
+        </tr>
+      );
+    });
+  }, [items, page, pageSize, selectedIsbns, copiedKey, activeBucket, selectedLot]);
 
   // 2. Fetch Items
   const fetchItems = async () => {
@@ -597,7 +752,7 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
             <button
               onClick={() => setShowExportMenu(!showExportMenu)}
               disabled={isExporting}
-              className="inline-flex items-center space-x-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold text-white bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 shadow-sm transition-all cursor-pointer disabled:opacity-50"
+              className="inline-flex items-center space-x-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold text-white btn-primary-gradient shadow-sm transition-all cursor-pointer disabled:opacity-50"
             >
               <FileSpreadsheet className="w-4 h-4" />
               <span>{isExporting ? 'Exporting...' : 'Export QC Verification'}</span>
@@ -1092,162 +1247,11 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
                     <th className="py-2.5 px-2 text-center text-[11px] bg-blue-50/60 dark:bg-blue-950/40 text-blue-900 dark:text-blue-300">Box A</th>
                     <th className="py-2.5 px-2 text-center text-[11px] bg-blue-50/60 dark:bg-blue-950/40 text-blue-900 dark:text-blue-300">Box B</th>
                     <th className="py-2.5 px-3 text-center">QC Status</th>
-                    <th className="py-2.5 px-3">S3 Path URI</th>
-                    <th className="py-2.5 px-3 text-center">Inspect</th>
+                    <th className="py-2.5 px-3">S3 Path URL</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800 bg-white dark:bg-slate-900">
-                  {items.map((it, idx) => {
-                    const rowNum = (page - 1) * pageSize + idx + 1;
-                    return (
-                      <tr
-                        key={it.isbn}
-                        className={`${selectedIsbns.has(it.isbn) ? 'bg-blue-50/70 dark:bg-blue-950/40' : 'hover:bg-blue-50/40 dark:hover:bg-slate-800/40'} transition-colors`}
-                      >
-                        <td className="py-2.5 px-3">
-                          <input
-                            type="checkbox"
-                            checked={selectedIsbns.has(it.isbn)}
-                            onChange={() => toggleSelectedIsbn(it.isbn)}
-                            className="w-3.5 h-3.5 rounded border-slate-300 text-brand-600 focus:ring-brand-500 cursor-pointer"
-                            aria-label={`Select ${it.isbn}`}
-                          />
-                        </td>
-                        <td className="py-2.5 px-3 text-slate-400 font-mono text-[11px]">{rowNum}</td>
-                        
-                        {/* Folder / ISBN */}
-                        <td className="py-2.5 px-3 font-mono font-bold text-brand-700 dark:text-blue-400">
-                          <div className="flex items-center space-x-1.5">
-                            <Folder className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                            <span>{it.isbn}/</span>
-                          </div>
-                        </td>
-
-                        {/* Box */}
-                        <td className="py-2.5 px-3 font-semibold text-slate-700 dark:text-slate-300">
-                          {it.boxNo}
-                        </td>
-
-                        {/* Title */}
-                        <td className="py-2.5 px-3 max-w-[220px] truncate font-medium text-slate-900 dark:text-white" title={it.journalName}>
-                          {it.journalName}
-                        </td>
-
-                        {/* Publisher */}
-                        <td className="py-2.5 px-3 max-w-[140px] truncate text-slate-500" title={it.publisher}>
-                          {it.publisher}
-                        </td>
-
-                        <td className="py-2.5 px-2 text-slate-600 dark:text-slate-400">{it.volume || '-'}</td>
-                        <td className="py-2.5 px-2 text-slate-600 dark:text-slate-400">{it.issues || '-'}</td>
-                        <td className="py-2.5 px-2 text-slate-600 dark:text-slate-400">{it.publicationYear || '-'}</td>
-                        
-                        {/* Parts */}
-                        <td className="py-2.5 px-2 font-bold text-center">
-                          {it.parts > 1 ? (
-                            <span className="inline-block px-2 py-0.5 rounded-md text-[11px] font-black bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300 border border-blue-300 dark:border-blue-700 shadow-sm" title={`Genuine Multi-Part Book: ${it.parts} Parts`}>
-                              {it.parts}
-                            </span>
-                          ) : (
-                            <span className="text-slate-500 font-semibold">1</span>
-                          )}
-                        </td>
-
-                        {/* 7 Individual Shots QC Checkmarks */}
-                        <td className="py-2.5 px-2 text-center">
-                          <span className={`inline-block px-1.5 py-0.5 rounded font-extrabold text-[10px] ${it.shots.frontCover ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300' : 'bg-rose-100 text-rose-800'}`}>
-                            {it.shots.frontCover ? 'Y' : 'N'}
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-2 text-center">
-                          <span className={`inline-block px-1.5 py-0.5 rounded font-extrabold text-[10px] ${it.shots.backCover ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300' : 'bg-rose-100 text-rose-800'}`}>
-                            {it.shots.backCover ? 'Y' : 'N'}
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-2 text-center">
-                          <span className={`inline-block px-1.5 py-0.5 rounded font-extrabold text-[10px] ${it.shots.titlePage ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300' : 'bg-rose-100 text-rose-800'}`}>
-                            {it.shots.titlePage ? 'Y' : 'N'}
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-2 text-center">
-                          <span className={`inline-block px-1.5 py-0.5 rounded font-extrabold text-[10px] ${it.shots.spine ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300' : 'bg-rose-100 text-rose-800'}`}>
-                            {it.shots.spine ? 'Y' : 'N'}
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-2 text-center">
-                          <span className={`inline-block px-1.5 py-0.5 rounded font-extrabold text-[10px] ${it.shots.editionNotice ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300' : 'bg-rose-100 text-rose-800'}`}>
-                            {it.shots.editionNotice ? 'Y' : 'N'}
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-2 text-center">
-                          <span className={`inline-block px-1.5 py-0.5 rounded font-extrabold text-[10px] ${it.shots.boxA ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300' : 'bg-rose-100 text-rose-800'}`}>
-                            {it.shots.boxA ? 'Y' : 'N'}
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-2 text-center">
-                          <span className={`inline-block px-1.5 py-0.5 rounded font-extrabold text-[10px] ${it.shots.boxB ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300' : 'bg-rose-100 text-rose-800'}`}>
-                            {it.shots.boxB ? 'Y' : 'N'}
-                          </span>
-                        </td>
-
-                        {/* Overall Status */}
-                        <td className="py-2.5 px-3 text-center">
-                          {it.inspection ? (
-                            <span
-                              title={`DB Physical Inspection (${it.inspection.checklistPassCount}/12): ${it.inspection.finalDisposition}${it.inspection.phRemarks ? ` — ${it.inspection.phRemarks}` : ''}`}
-                              className={`inline-flex items-center space-x-1 px-2.5 py-1 rounded-full text-[11px] font-extrabold border ${
-                                it.inspection.releaseForScanning
-                                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/80 dark:text-emerald-300 border-emerald-300/60 dark:border-emerald-800'
-                                  : 'bg-amber-100 text-amber-800 dark:bg-amber-950/80 dark:text-amber-300 border-amber-300/60 dark:border-amber-800'
-                              }`}
-                            >
-                              {it.inspection.releaseForScanning ? (
-                                <CheckCircle2 className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
-                              ) : (
-                                <AlertCircle className="w-3 h-3 text-amber-600 dark:text-amber-400" />
-                              )}
-                              <span className="truncate max-w-[140px]">{it.inspection.finalDisposition}</span>
-                            </span>
-                          ) : it.allImagesComplete ? (
-                            <span className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-full text-[11px] font-extrabold bg-emerald-100 text-emerald-800 dark:bg-emerald-950/80 dark:text-emerald-300 border border-emerald-300/60 dark:border-emerald-800">
-                              <CheckCircle2 className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
-                              <span>Ok For Scanning</span>
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center space-x-1 px-2.5 py-1 rounded-full text-[11px] font-extrabold bg-rose-100 text-rose-800 dark:bg-rose-950/80 dark:text-rose-300 border border-rose-300/60 dark:border-rose-800">
-                              <AlertCircle className="w-3 h-3 text-rose-600 dark:text-rose-400" />
-                              <span>Incomplete ({it.fileCount}/{it.parts > 1 ? (2 + it.parts * 5) : 7})</span>
-                            </span>
-                          )}
-                        </td>
-
-                        {/* S3 Path */}
-                        <td className="py-2.5 px-3 font-mono text-[11px] text-slate-500 max-w-[200px] truncate">
-                          <div className="flex items-center space-x-1.5">
-                            <span className="truncate">{it.s3Path}</span>
-                            <button
-                              onClick={() => copyToClipboard(it.s3Path, it.isbn)}
-                              title="Copy S3 Path"
-                              className="text-slate-400 hover:text-slate-700 dark:hover:text-white"
-                            >
-                              {copiedKey === it.isbn ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                            </button>
-                          </div>
-                        </td>
-
-                        {/* Inspect Button */}
-                        <td className="py-2.5 px-3 text-center">
-                          <button
-                            onClick={() => openInspectModal(it)}
-                            className="p-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 dark:bg-slate-800 dark:hover:bg-slate-700 text-brand-700 dark:text-blue-400 transition-colors cursor-pointer"
-                            title="Inspect S3 Images in High Resolution (Live Synced with S3 Browser)"
-                          >
-                            <Eye className="w-4 h-4" />
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
+                  {tableRows}
                 </tbody>
               </table>
             )}
@@ -1340,7 +1344,7 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
               ) : (
                 <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
                   {imageFiles.map((f, i) => {
-                    const proxyUrl = buildProxyUrl(f);
+                    const proxyUrl = buildProxyUrl(f, true);
                     const shotName = getShotFriendlyName(f.filename, i);
                     return (
                       <div 
@@ -1349,6 +1353,7 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
                           setLightboxIndex(i);
                           setZoomLevel(1);
                           setRotation(0);
+                          setPanPosition({ x: 0, y: 0 });
                         }}
                         className="group bg-slate-50 dark:bg-slate-800/80 rounded-2xl p-2.5 border border-slate-200 dark:border-slate-700/80 hover:border-brand-500 dark:hover:border-blue-500 hover:shadow-lg transition-all cursor-pointer flex flex-col"
                       >
@@ -1357,6 +1362,7 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
                             src={proxyUrl}
                             alt={f.filename}
                             loading="lazy"
+                            decoding="async"
                             className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                             onError={(e) => {
                               // On error, show clean fallback badge
@@ -1390,7 +1396,7 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
             {/* Modal Footer */}
             <div className="p-3 bg-slate-50 dark:bg-slate-800/60 border-t border-slate-200 dark:border-slate-800 flex items-center text-xs">
               <div className="font-mono text-slate-500 text-[11px] truncate select-all">
-                URI: {inspectModalItem.s3Path}
+                URL: {inspectModalItem.s3Path}
               </div>
             </div>
           </div>
@@ -1467,7 +1473,7 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
 
         return createPortal(
           <div 
-            className="fixed inset-0 z-[99999] bg-black/95 backdrop-blur-md flex flex-col items-center justify-between p-4 select-none animate-in fade-in duration-200"
+            className="fixed inset-0 z-[99999] bg-black/95 flex flex-col items-center justify-between p-4 select-none animate-in fade-in duration-150"
             onClick={() => setLightboxIndex(null)}
           >
             {/* Top Toolbar */}
@@ -1562,9 +1568,11 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
                 src={activeProxyUrl}
                 alt={activeFile.filename}
                 draggable={false}
+                decoding="async"
                 style={{
-                  transform: `translate(${panPosition.x}px, ${panPosition.y}px) scale(${zoomLevel}) rotate(${rotation}deg)`,
+                  transform: `translate3d(${panPosition.x}px, ${panPosition.y}px, 0) scale(${zoomLevel}) rotate(${rotation}deg)`,
                   transformOrigin: 'center center',
+                  willChange: 'transform',
                   transition: isDragging ? 'none' : 'transform 0.12s ease-out'
                 }}
                 className={`max-h-[80vh] max-w-[85vw] object-contain rounded-xl shadow-2xl ${
@@ -1590,7 +1598,7 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
             <div className="w-full max-w-4xl flex items-center justify-center space-x-2 py-2 overflow-x-auto z-20" onClick={e => e.stopPropagation()}>
               {imageFiles.map((f, idx) => {
                 const isActive = idx === lightboxIndex;
-                const thumbProxy = buildProxyUrl(f);
+                const thumbProxy = buildProxyUrl(f, true);
                 const sName = getShotFriendlyName(f.filename, idx);
                 return (
                   <button
@@ -1611,6 +1619,7 @@ export const S3CloudExplorer: React.FC<S3CloudExplorerProps> = ({
                     <img
                       src={thumbProxy}
                       alt={f.filename}
+                      decoding="async"
                       className="w-full h-full object-cover"
                     />
                     <div className="absolute bottom-0 inset-x-0 bg-black/80 text-[8px] sm:text-[9px] text-center text-white font-mono truncate px-0.5">
