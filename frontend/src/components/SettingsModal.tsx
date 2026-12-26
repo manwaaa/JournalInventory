@@ -195,19 +195,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         }
       }
 
-      // Save this browser's Workstation ID locally so PC 1..7 keep independent watermark stamps on a central host
-      if (config.watermarkStation && config.watermarkStation.trim()) {
-        localStorage.setItem('verification_station_name', config.watermarkStation.trim());
+      // Save this browser's Workstation ID locally ONLY — never overwrite the central host's config.json
+      const localStationId = (config.watermarkStation || '').trim();
+      if (localStationId) {
+        localStorage.setItem('verification_station_name', localStationId);
       }
+
+      // Exclude per-browser fields (watermarkStation, stationName, stationRole, activeClient)
+      // so saving Settings on PC 2–7 never renames or changes PC 1's global server config
+      const {
+        watermarkStation: _ws,
+        stationName: _sn,
+        stationRole: _sr,
+        activeClient: _ac,
+        ...sharedServerConfig
+      } = config;
 
       const res = await fetch('/api/system/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          ...config,
+          ...sharedServerConfig,
           peerIps: basePeerIps,
           peerIp: basePeerIps[0] ? basePeerIps[0].split(':')[0] : (config.peerIp || ''),
-          activeClient: selectedClient,
           clientProfiles: finalProfiles,
           boxCameraDeviceId: selectedBoxCam,
           bookCameraDeviceId: selectedBookCam,

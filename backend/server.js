@@ -5988,7 +5988,7 @@ async function autoGenerateArunInventoryReport(lotNumber, client = 'Jaguar', tri
     const filename = `${safeLot}_Arun_PreProcessing_Inventory_Report.xlsx`;
     const filePath = path.join(reportsDir, filename);
     const buffer = await writeXlsxWorkbookAsync(qcResult.wb);
-    const tmpFilePath = `${filePath}.tmp_${Date.now()}`;
+    const tmpFilePath = `${filePath}.tmp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     await fs.writeFile(tmpFilePath, buffer);
     for (let attempt = 0; attempt < 4; attempt++) {
       try {
@@ -8507,7 +8507,7 @@ app.post('/api/capture/save-shot', async (req, res) => {
     // Save image buffer to disk atomically (with brief EBUSY/EPERM retry on Windows)
     const cleanBase64 = imageBase64.replace(/^data:image\/\w+;base64,/, '');
     const buffer = Buffer.from(cleanBase64, 'base64');
-    const tmpFilePath = `${filePath}.tmp_${Date.now()}`;
+    const tmpFilePath = `${filePath}.tmp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     await fs.writeFile(tmpFilePath, buffer);
     for (let attempt = 0; attempt < 4; attempt++) {
       try {
@@ -8524,7 +8524,8 @@ app.post('/api/capture/save-shot', async (req, res) => {
     }
 
     // Universal manifest lookup for lot & box (manifest is authoritative; never bleed from a different active ISBN)
-    const manifestMatchForShot = findManifestItem(baseIsbnOnly) || findManifestItem(cleanIsbn) || findManifestItem(isbn);
+    const manifestLookupClient = (req.body.client && typeof req.body.client === 'string') ? req.body.client.trim() : null;
+    const manifestMatchForShot = findManifestItem(baseIsbnOnly, manifestLookupClient) || findManifestItem(cleanIsbn, manifestLookupClient) || findManifestItem(isbn, manifestLookupClient);
     const isSameSessionIsbn = Boolean(currentSession.activeIsbn && currentSession.activeIsbn === cleanIsbn);
     const validShotLot = (lotNumber && !isUnassignedLot(lotNumber) && lotNumber !== 'Lot-1') ? lotNumber : '';
     const validShotBox = (boxNumber && canonicalizeBoxNumber(boxNumber)) ? boxNumber : '';
@@ -8698,6 +8699,19 @@ app.post('/api/capture/save-shot', async (req, res) => {
                 const itemFolder = getFolderForIdentifier(itemClean);
                 if (fs.existsSync(itemFolder)) {
                   await applyBoxShotsToIsbn(itemClean, resolvedLot, resolvedBox, itemFolder, true);
+                  // If Shots 3–7 were already captured before Box A/B arrived, trigger immediate S3 upload on 7/7
+                  let siblingShots = 0;
+                  for (let ss = 1; ss <= 7; ss++) {
+                    if (findShotFileInFolder(itemFolder, ss, itemClean)) siblingShots++;
+                  }
+                  if (siblingShots >= 7) {
+                    const sibMeta = readIsbnMetadata(itemClean);
+                    const sibClient = getItemClient(itemClean, sibMeta, itemFolder);
+                    const sibEff = getEffectiveS3Config({}, sibClient);
+                    if (sibEff.isConfigured && sibEff.s3Enabled) {
+                      enqueueS3Upload(itemClean, false, true);
+                    }
+                  }
                 }
               }
             }
@@ -10316,7 +10330,7 @@ app.post('/api/sync/receive-shot', async (req, res) => {
 
     const cleanBase64 = imageBase64.replace(/^data:image\/\w+;base64,/, '');
     const buffer = Buffer.from(cleanBase64, 'base64');
-    const tmpFilePath = `${filePath}.tmp_${Date.now()}`;
+    const tmpFilePath = `${filePath}.tmp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     await fs.writeFile(tmpFilePath, buffer);
     for (let attempt = 0; attempt < 4; attempt++) {
       try {
