@@ -1566,23 +1566,15 @@ function getAllTargetPeers() {
   return Array.from(peers);
 }
 
-// Smart Box Source peers: prioritize PC 1 & PC 2 (box_level / all_in_one / box_spine) and manual peers,
-// and skip peers confirmed to be book_level (PC 3-7) so Book PCs don't waste requests polling each other.
+// Smart Box Source peers: prioritize PC 1 & PC 2 (box_level / all_in_one / box_spine),
+// then manual/unknown-role peers, and keep book_level peers (PC 3-7) as last-resort fallback
+// so every PC can still receive Box A & Box B even if a Box PC is busy/offline or misconfigured.
 function getBoxSourcePeers() {
   if (!config.peerSyncEnabled) return [];
   const manualSet = new Set(getManualPeerAddrs());
-  const allPeers = getAllTargetPeers();
-  const candidates = allPeers.filter(addr => {
-    const entry = peerRegistry.get(addr);
-    if (!entry) return true;
-    // Always include manually pinned peers unless confirmed strictly book_level? Keep manual peers if role unknown or box-capable
-    if (entry.stationRole === 'book_level' && !manualSet.has(addr)) {
-      return false;
-    }
-    return true;
-  });
+  const candidates = getAllTargetPeers();
 
-  // Sort confirmed box_level stations first, then manual peers, then unknown-role peers
+  // Sort confirmed box_level stations first, then box-capable, manual, unknown-role, and book_level last
   candidates.sort((a, b) => {
     const ea = peerRegistry.get(a);
     const eb = peerRegistry.get(b);
@@ -1590,7 +1582,8 @@ function getBoxSourcePeers() {
       if (e?.stationRole === 'box_level') return 0;
       if (e?.stationRole === 'all_in_one' || e?.stationRole === 'box_spine') return 1;
       if (manualSet.has(addr)) return 2;
-      return 3;
+      if (!e?.stationRole) return 3;
+      return 4; // book_level fallback (relay if it already cached Box A/B)
     };
     return score(ea, a) - score(eb, b);
   });
@@ -1636,9 +1629,16 @@ for (const savedAddr of getManualPeerAddrs()) {
   registerPeer(savedAddr, { source: 'manual', reachable: false, touchLastSeen: false });
 }
 
+function getPreferredLanIp() {
+  const ips = getNetworkIps().filter(i => i.address && !i.address.startsWith('169.254.'));
+  if (ips.length === 0) return '';
+  const isVirtualIface = (name = '') => /vethernet|wsl|docker|virtualbox|vmware|loopback|hyper-v|vpn|tun|tap/i.test(name);
+  const physical = ips.filter(i => !isVirtualIface(i.interface));
+  return (physical[0] || ips[0]).address || '';
+}
+
 function getLocalHeadersForPeer() {
-  const ips = getNetworkIps();
-  const primaryIp = ips[0]?.address || '';
+  const primaryIp = getPreferredLanIp();
   return {
     'X-Peer-Ip': primaryIp,
     'X-Peer-Port': String(PORT),
@@ -1731,59 +1731,67 @@ async function scanLocalSubnetForPeers() {
   if (!config.peerSyncEnabled) return [];
   if (isScanningSubnet) return [];
   isScanningSubnet = true;
-  const localIps = getNetworkIps();
+  const localIps = getNetworkIps().filter(i => i.address && !i.address.startsWith('169.254.'));
   if (localIps.length === 0) {
     isScanningSubnet = false;
     return [];
   }
 
-  const primaryIp = localIps[0].address;
-  const subnetBase = primaryIp.substring(0, primaryIp.lastIndexOf('.'));
+  const isVirtualIface = (name = '') => /vethernet|wsl|docker|virtualbox|vmware|loopback|hyper-v|vpn|tun|tap/i.test(name);
+  const orderedIps = [
+    ...localIps.filter(i => !isVirtualIface(i.interface)),
+    ...localIps.filter(i => isVirtualIface(i.interface))
+  ];
+  const subnetBases = Array.from(new Set(
+    orderedIps.map(i => i.address.substring(0, i.address.lastIndexOf('.')))
+  )).slice(0, 3);
   const myIps = new Set(localIps.map(i => i.address));
   const foundPeers = [];
 
   try {
     const batchSize = 35;
-    for (let start = 1; start < 255; start += batchSize) {
-      const promises = [];
-      for (let i = start; i < start + batchSize && i < 255; i++) {
-        const targetIp = `${subnetBase}.${i}`;
-        if (myIps.has(targetIp)) continue;
+    for (const subnetBase of subnetBases) {
+      for (let start = 1; start < 255; start += batchSize) {
+        const promises = [];
+        for (let i = start; i < start + batchSize && i < 255; i++) {
+          const targetIp = `${subnetBase}.${i}`;
+          if (myIps.has(targetIp)) continue;
 
-        promises.push(
-          fetch(`http://${targetIp}:${PORT}/api/health`, {
-            headers: getLocalHeadersForPeer(),
-            signal: AbortSignal.timeout(450)
-          }).then(async res => {
-            if (!res.ok) return null;
-            const health = await res.json().catch(() => ({}));
-            return { ip: targetIp, health };
-          }).catch(() => null)
-        );
-      }
-      const results = await Promise.all(promises);
-      for (const r of results) {
-        if (r && r.ip) {
-          const peerAddr = `${r.ip}:${PORT}`;
-          registerPeer(peerAddr, {
-            hostname: r.health?.hostname || '',
-            stationName: r.health?.stationName || r.health?.hostname || '',
-            stationRole: r.health?.stationRole || '',
-            source: 'subnet',
-            reachable: true
-          });
-          foundPeers.push(r.ip);
-          if (!config.peerIp) {
-            config.peerIp = r.ip;
-            config.peerPort = PORT;
-            saveConfig();
+          promises.push(
+            fetch(`http://${targetIp}:${PORT}/api/health`, {
+              headers: getLocalHeadersForPeer(),
+              signal: AbortSignal.timeout(450)
+            }).then(async res => {
+              if (!res.ok) return null;
+              const health = await res.json().catch(() => ({}));
+              return { ip: targetIp, health };
+            }).catch(() => null)
+          );
+        }
+        const results = await Promise.all(promises);
+        for (const r of results) {
+          if (r && r.ip) {
+            const peerAddr = `${r.ip}:${PORT}`;
+            registerPeer(peerAddr, {
+              hostname: r.health?.hostname || '',
+              stationName: r.health?.stationName || r.health?.hostname || '',
+              stationRole: r.health?.stationRole || '',
+              source: 'subnet',
+              reachable: true
+            });
+            foundPeers.push(r.ip);
+            if (!config.peerIp) {
+              config.peerIp = r.ip;
+              config.peerPort = PORT;
+              saveConfig();
+            }
+            broadcastSession('PEER_CONNECTED', {
+              peerIp: r.ip,
+              peerPort: PORT,
+              stationName: r.health?.stationName || '',
+              stationRole: r.health?.stationRole || ''
+            });
           }
-          broadcastSession('PEER_CONNECTED', {
-            peerIp: r.ip,
-            peerPort: PORT,
-            stationName: r.health?.stationName || '',
-            stationRole: r.health?.stationRole || ''
-          });
         }
       }
     }
@@ -1796,14 +1804,23 @@ async function scanLocalSubnetForPeers() {
 
 // Auto-discover peer PC when it queries this workstation over LAN
 app.use((req, res, next) => {
-  const headerPeerIp = req.headers['x-peer-ip'];
+  const headerPeerIp = typeof req.headers['x-peer-ip'] === 'string' ? req.headers['x-peer-ip'].trim() : '';
   const headerPeerPort = req.headers['x-peer-port'] || '3001';
   const headerPeerStation = typeof req.headers['x-peer-station'] === 'string' ? req.headers['x-peer-station'].trim() : '';
   const headerPeerRole = typeof req.headers['x-peer-role'] === 'string' ? req.headers['x-peer-role'].trim() : '';
+  const socketRemoteIp = (req.socket?.remoteAddress || '').replace(/^::ffff:/, '').trim();
+  const isValidSocketPeer = Boolean(
+    socketRemoteIp &&
+    socketRemoteIp !== '127.0.0.1' &&
+    socketRemoteIp !== '::1' &&
+    socketRemoteIp !== 'localhost'
+  );
 
-  if (headerPeerIp && typeof headerPeerIp === 'string') {
-    const cleanIp = headerPeerIp.trim();
-    const peerAddr = normalizePeerAddr(`${cleanIp}:${headerPeerPort}`);
+  // Prefer the actual socket IP the peer reached us from (avoids registering unreachable VPN/WSL/virtual NIC IPs from X-Peer-Ip)
+  if (headerPeerIp || req.path.startsWith('/api/sync/') || (req.path === '/api/boxes/list' && req.query.all === 'true')) {
+    const resolvedIp = isValidSocketPeer ? socketRemoteIp : headerPeerIp;
+    const resolvedPort = headerPeerPort || String(config.peerPort || 3001);
+    const peerAddr = resolvedIp ? normalizePeerAddr(`${resolvedIp}:${resolvedPort}`) : '';
     if (peerAddr) {
       registerPeer(peerAddr, {
         stationName: headerPeerStation || undefined,
@@ -1812,18 +1829,8 @@ app.use((req, res, next) => {
         reachable: true
       });
       if (!config.peerIp) {
-        config.peerIp = cleanIp;
-        config.peerPort = parseInt(headerPeerPort, 10) || 3001;
-        saveConfig();
-      }
-    }
-  } else if (req.path.startsWith('/api/sync/') || (req.path === '/api/boxes/list' && req.query.all === 'true')) {
-    const remote = (req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
-    const peerAddr = normalizePeerAddr(`${remote}:${config.peerPort || 3001}`);
-    if (peerAddr) {
-      registerPeer(peerAddr, { source: 'inbound', reachable: true });
-      if (!config.peerIp) {
-        config.peerIp = remote;
+        config.peerIp = resolvedIp;
+        config.peerPort = parseInt(resolvedPort, 10) || 3001;
         saveConfig();
       }
     }
@@ -2343,7 +2350,7 @@ async function fetchMissingProofToLocal(dir, filename) {
         const peerUrl = `http://${peerAddr}/proofs${relUrlPath}`;
         const peerRes = await fetch(peerUrl, {
           headers: getLocalHeadersForPeer(),
-          signal: AbortSignal.timeout(2000)
+          signal: AbortSignal.timeout(4000)
         }).catch(() => null);
         if (!peerRes) {
           markPeerFailure(peerAddr);
@@ -7221,7 +7228,7 @@ async function pullSingleBoxShotsFromPeer(lotNumber, boxNumber) {
         const peerApiUrl = `http://${peerAddr}/api/sync/get-box-shots?lotNumber=${encodeURIComponent(lotNumber || '')}&boxNumber=${encodeURIComponent(boxNumber || '')}&client=${encodeURIComponent(targetClient)}`;
         const apiRes = await fetch(peerApiUrl, {
           headers: getLocalHeadersForPeer(),
-          signal: AbortSignal.timeout(900)
+          signal: AbortSignal.timeout(2500)
         }).catch(() => null);
 
         if (!apiRes) {
@@ -9042,7 +9049,7 @@ async function syncAllBoxShotsFromPeer() {
           const peerUrl = `http://${peerAddr}/api/boxes/list?all=true&boxesOnly=true`;
           const res = await fetch(peerUrl, {
             headers: getLocalHeadersForPeer(),
-            signal: AbortSignal.timeout(4000)
+            signal: AbortSignal.timeout(8000)
           }).catch(() => null);
           if (!res) {
             markPeerFailure(peerAddr);
@@ -11685,6 +11692,14 @@ setInterval(() => {
     syncAllJournalsFromPeer().catch(() => {});
   }
 }, 12000);
+
+// Periodic subnet re-scan fallback every 60s when no peer is currently reachable (e.g. UDP broadcast blocked or PC booted later)
+setInterval(() => {
+  if (!config.peerSyncEnabled) return;
+  if (!isPeerReachable()) {
+    scanLocalSubnetForPeers().catch(() => {});
+  }
+}, 60000);
 
 // Background S3 scan every 90 seconds (protected by isScanningS3 mutex & event-loop yielding)
 setInterval(() => {
