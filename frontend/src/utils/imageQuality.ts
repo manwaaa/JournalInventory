@@ -217,3 +217,138 @@ export function applySharpnessBoost(canvas: HTMLCanvasElement, amount: number): 
   ctx.putImageData(imgData, 0, 0);
 }
 
+export interface PillarboxCropResult {
+  hasBars: boolean;
+  leftFrac: number;
+  rightFrac: number;
+  barFrac: number;
+  scale: number;
+  edgeLit: boolean;
+}
+
+const NO_PILLARBOX: PillarboxCropResult = {
+  hasBars: false,
+  leftFrac: 0,
+  rightFrac: 0,
+  barFrac: 0,
+  scale: 1,
+  edgeLit: false
+};
+
+/**
+ * Detects genuine, symmetric pure-black pillarbox bars baked into a camera frame
+ * (common on CZUR / Sunplus 04fc:6333 cameras outputting 4:3 sensor frames padded
+ * inside a 16:9 3072×1728 or 1920×1080 stream).
+ */
+export function detectPillarboxCrop(
+  source: CanvasImageSource,
+  srcWidth: number,
+  srcHeight: number,
+  reusableCanvas?: HTMLCanvasElement
+): PillarboxCropResult {
+  if (!source || srcWidth < 64 || srcHeight < 64) {
+    return NO_PILLARBOX;
+  }
+
+  try {
+    const sampleW = 320;
+    const sampleH = Math.max(48, Math.round((srcHeight / srcWidth) * sampleW));
+    const canvas = reusableCanvas || document.createElement('canvas');
+    if (canvas.width !== sampleW) canvas.width = sampleW;
+    if (canvas.height !== sampleH) canvas.height = sampleH;
+
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return NO_PILLARBOX;
+
+    ctx.drawImage(source, 0, 0, sampleW, sampleH);
+    const data = ctx.getImageData(0, 0, sampleW, sampleH).data;
+
+    // Sample 16 evenly spaced rows between 8% and 92% height (skips top/bottom housing edges)
+    const rowCount = 16;
+    const sampleRows: number[] = [];
+    for (let i = 0; i < rowCount; i++) {
+      const y = Math.round(sampleH * (0.08 + (0.84 * i) / (rowCount - 1)));
+      sampleRows.push(Math.min(sampleH - 1, Math.max(0, y)));
+    }
+
+    const isColumnBlack = (x: number): boolean => {
+      let darkPixels = 0;
+      let lumaSum = 0;
+      for (let i = 0; i < rowCount; i++) {
+        const idx = (sampleRows[i] * sampleW + x) << 2;
+        const r = data[idx];
+        const g = data[idx + 1];
+        const b = data[idx + 2];
+        const maxCh = r > g ? (r > b ? r : b) : (g > b ? g : b);
+        if (maxCh <= 18) darkPixels++;
+        lumaSum += 0.299 * r + 0.587 * g + 0.114 * b;
+      }
+      return darkPixels >= rowCount - 1 && lumaSum / rowCount <= 8;
+    };
+
+    const getRegionMeanLuma = (xStart: number, xEnd: number): number => {
+      const clampedStart = Math.max(0, Math.min(sampleW - 1, xStart));
+      const clampedEnd = Math.max(clampedStart, Math.min(sampleW - 1, xEnd));
+      let sum = 0;
+      let count = 0;
+      for (let x = clampedStart; x <= clampedEnd; x++) {
+        for (let i = 0; i < rowCount; i++) {
+          const idx = (sampleRows[i] * sampleW + x) << 2;
+          sum += 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+          count++;
+        }
+      }
+      return count > 0 ? sum / count : 0;
+    };
+
+    // Detect if outer 3% strips on both sides are clearly lit (indicates true full-frame video)
+    const outerSpan = Math.max(4, Math.floor(sampleW * 0.03));
+    const outerLeftLuma = getRegionMeanLuma(0, outerSpan - 1);
+    const outerRightLuma = getRegionMeanLuma(sampleW - outerSpan, sampleW - 1);
+    const edgeLit = outerLeftLuma >= 22 || outerRightLuma >= 22;
+
+    const maxBarCols = Math.floor(sampleW * 0.25);
+
+    let leftCols = 0;
+    while (leftCols < maxBarCols && isColumnBlack(leftCols)) {
+      leftCols++;
+    }
+
+    let rightCols = 0;
+    while (rightCols < maxBarCols && isColumnBlack(sampleW - 1 - rightCols)) {
+      rightCols++;
+    }
+
+    const leftFrac = leftCols / sampleW;
+    const rightFrac = rightCols / sampleW;
+
+    // Require genuine bilateral bars (>= 3% each side) with close symmetry
+    if (leftFrac < 0.03 || rightFrac < 0.03 || Math.abs(leftFrac - rightFrac) > 0.04) {
+      return { ...NO_PILLARBOX, edgeLit };
+    }
+
+    // Require a clear brightness jump just inside both bars (avoids false crops in dark rooms)
+    const innerLeftLuma = getRegionMeanLuma(leftCols + 2, leftCols + 6);
+    const innerRightLuma = getRegionMeanLuma(sampleW - 1 - rightCols - 6, sampleW - 1 - rightCols - 2);
+    if (innerLeftLuma < 28 || innerRightLuma < 28) {
+      return { ...NO_PILLARBOX, edgeLit: false };
+    }
+
+    // Small safety margin (+0.5%) hides JPEG/MJPEG compression fringe right at the bar seam
+    const rawMaxBar = Math.max(leftFrac, rightFrac);
+    const barFrac = Math.min(0.26, rawMaxBar + 0.005);
+    const scale = Math.min(1.85, 1 / Math.max(0.4, 1 - 2 * barFrac));
+
+    return {
+      hasBars: true,
+      leftFrac,
+      rightFrac,
+      barFrac,
+      scale,
+      edgeLit: false
+    };
+  } catch {
+    return NO_PILLARBOX;
+  }
+}
+

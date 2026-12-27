@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Camera, CameraOff, RefreshCw, AlertCircle, Zap, ZapOff, ArrowRight, Package, ArrowLeftRight, Check, CheckCircle2, RotateCcw, RotateCw, FlipHorizontal, FlipVertical, SlidersHorizontal, X, Sparkles, ZoomIn, ZoomOut } from 'lucide-react';
 import {
   CameraDevice,
@@ -8,11 +8,13 @@ import {
   CameraResolutionPreset,
   CameraCaptureMode,
   CAMERA_RESOLUTION_PRESETS,
+  NATIVE_MAX_RESOLUTION,
   CameraHardwareCapabilities,
   CameraHardwareSettings,
   CameraImageAdjustments,
   SUPER_CLEAR_CAMERA_ADJUSTMENTS
 } from '../types';
+import { detectPillarboxCrop } from '../utils/imageQuality';
 
 interface CameraViewfinderProps {
   videoRef: React.RefObject<HTMLVideoElement>;
@@ -72,6 +74,8 @@ interface CameraViewfinderProps {
   onResetImageAdjustments?: () => void;
   onApplyHardwareSetting?: (key: keyof CameraHardwareSettings, value: number | string) => Promise<boolean>;
   onResetHardwareSettings?: () => Promise<void>;
+  czurPedalConnected?: boolean;
+  externalFlashTick?: number;
 }
 
 export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
@@ -131,10 +135,65 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   onImageAdjustmentsChange,
   onResetImageAdjustments,
   onApplyHardwareSetting,
-  onResetHardwareSettings
+  onResetHardwareSettings,
+  czurPedalConnected = false,
+  externalFlashTick = 0
 }) => {
   const [triggerFlash, setTriggerFlash] = useState<boolean>(false);
   const [showQualityPanel, setShowQualityPanel] = useState<boolean>(false);
+  const [pillarboxScale, setPillarboxScale] = useState<number>(1);
+  const pillarboxCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const pillarboxEdgeLitCountRef = useRef<number>(0);
+
+  // Continuously detect & crop baked-in black side bars (e.g., CZUR 04fc:6333 4:3-in-16:9 frames)
+  useEffect(() => {
+    if (!isStreaming) {
+      setPillarboxScale(1);
+      pillarboxEdgeLitCountRef.current = 0;
+      return;
+    }
+
+    const probeFrame = () => {
+      const video = videoRef.current;
+      if (!video || video.readyState < 2 || video.videoWidth < 64 || video.videoHeight < 64) {
+        return;
+      }
+      if (!pillarboxCanvasRef.current) {
+        pillarboxCanvasRef.current = document.createElement('canvas');
+      }
+      const res = detectPillarboxCrop(
+        video,
+        video.videoWidth,
+        video.videoHeight,
+        pillarboxCanvasRef.current
+      );
+      if (res.hasBars) {
+        pillarboxEdgeLitCountRef.current = 0;
+        setPillarboxScale((prev) => (Math.abs(prev - res.scale) > 0.02 ? res.scale : prev));
+      } else if (res.edgeLit) {
+        pillarboxEdgeLitCountRef.current += 1;
+        if (pillarboxEdgeLitCountRef.current >= 2) {
+          setPillarboxScale((prev) => (prev !== 1 ? 1 : prev));
+        }
+      }
+    };
+
+    const initialTimer = setTimeout(probeFrame, 250);
+    const interval = setInterval(probeFrame, 900);
+    return () => {
+      clearTimeout(initialTimer);
+      clearInterval(interval);
+    };
+  }, [isStreaming, selectedDeviceId, resolution.width, resolution.height, resolutionPreset, videoRef]);
+
+  // Trigger visual shutter flash when hardware foot pedal captures a photo
+  useEffect(() => {
+    if (externalFlashTick > 0) {
+      setTriggerFlash(true);
+      const timer = setTimeout(() => setTriggerFlash(false), 350);
+      return () => clearTimeout(timer);
+    }
+  }, [externalFlashTick]);
 
   // When viewfinder mounts or becomes visible, verify video stream is playing
   useEffect(() => {
@@ -400,9 +459,11 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
               <SlidersHorizontal className="w-3.5 h-3.5 text-brand-300" />
               <span className="hidden sm:inline font-sans font-bold">Quality</span>
               <span className="text-slate-300 hidden md:inline">
-                {photoMaxResolution &&
-                captureMode === 'still_photo' &&
-                photoMaxResolution.width * photoMaxResolution.height > resolution.width * resolution.height
+                {resolutionPreset === 'max'
+                  ? `${NATIVE_MAX_RESOLUTION.width}×${NATIVE_MAX_RESOLUTION.height}`
+                  : photoMaxResolution &&
+                    captureMode === 'still_photo' &&
+                    photoMaxResolution.width * photoMaxResolution.height > resolution.width * resolution.height
                   ? `${photoMaxResolution.width}×${photoMaxResolution.height} Still`
                   : `${resolution.width}×${resolution.height}`}{' '}
                 • {Math.round(imageQuality * 100)}%
@@ -464,7 +525,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             transform: `rotate(${rotation}deg) scale(${
               (rotation === 90 || rotation === 270
                 ? (resolution.width > 0 && resolution.height > 0 ? resolution.height / resolution.width : 9 / 16)
-                : 1) * zoomLevel
+                : pillarboxScale) * zoomLevel
             }) scaleX(${flipHorizontal ? -1 : 1}) scaleY(${flipVertical ? -1 : 1})`,
             transformOrigin: 'center center',
             filter:
@@ -474,7 +535,9 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                 ? `brightness(${imageAdjustments.brightness}%) contrast(${imageAdjustments.contrast}%) saturate(${imageAdjustments.saturation}%)`
                 : undefined
           }}
-          className={`w-full h-full object-contain transition-transform duration-300 ease-out ${
+          className={`w-full h-full ${
+            rotation === 90 || rotation === 270 ? 'object-contain' : 'object-cover'
+          } transition-transform duration-300 ease-out ${
             isCameraUnavailable ? 'opacity-0' : 'opacity-100'
           }`}
         />
@@ -588,21 +651,24 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                   </button>
                 </div>
 
-                {/* Alert if camera is running below its hardware max */}
-                {hardwareCapabilities.width?.max &&
-                  resolution.width > 0 &&
-                  resolution.width < hardwareCapabilities.width.max &&
+                {/* Alert if camera stream is not locked to 1920x1080 when Native Max is selected */}
+                {resolution.width > 0 &&
+                  (resolution.width !== NATIVE_MAX_RESOLUTION.width || resolution.height !== NATIVE_MAX_RESOLUTION.height) &&
+                  (resolutionPreset === 'max' ||
+                    (hardwareCapabilities.width?.max && hardwareCapabilities.width.max >= NATIVE_MAX_RESOLUTION.width)) &&
                   onResolutionPresetChange && (
                     <div className="p-2 rounded-xl bg-amber-500/15 border border-amber-400/40 flex items-center justify-between gap-2 text-[10px] text-amber-200">
                       <span>
-                        Running below max ({hardwareCapabilities.width.max}×{hardwareCapabilities.height?.max})
+                        {resolutionPreset === 'max'
+                          ? `Stream ${resolution.width}×${resolution.height} (Output locked 1920×1080)`
+                          : `Not at Full HD 1920×1080`}
                       </span>
                       <button
                         type="button"
                         onClick={() => onResolutionPresetChange('max')}
                         className="px-2 py-0.5 rounded bg-amber-400 text-slate-950 font-extrabold shrink-0 cursor-pointer"
                       >
-                        Use Max
+                        Lock 1080p
                       </button>
                     </div>
                   )}
@@ -612,10 +678,17 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                   <div className="space-y-1">
                     <label className="text-[11px] font-bold text-slate-200 flex items-center justify-between">
                       <span>Sensor Resolution</span>
-                      {hardwareCapabilities.width?.max && hardwareCapabilities.height?.max && (
+                      {resolutionPreset === 'max' ? (
                         <span className="text-[10px] font-mono text-emerald-400">
-                          Max: {hardwareCapabilities.width.max}×{hardwareCapabilities.height.max}
+                          Locked: {NATIVE_MAX_RESOLUTION.width}×{NATIVE_MAX_RESOLUTION.height}
                         </span>
+                      ) : (
+                        hardwareCapabilities.width?.max &&
+                        hardwareCapabilities.height?.max && (
+                          <span className="text-[10px] font-mono text-emerald-400">
+                            Max: {hardwareCapabilities.width.max}×{hardwareCapabilities.height.max}
+                          </span>
+                        )
                       )}
                     </label>
                     <select
@@ -1221,6 +1294,15 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
               {stationRole !== 'box_level' && hasBoxShots && shotNum === 3 && (
                 <span className="ml-2 text-[10px] font-bold text-emerald-400">
                   ✓ Box Shots 1 & 2 Loaded
+                </span>
+              )}
+              {czurPedalConnected && (
+                <span
+                  className="ml-2 inline-flex items-center space-x-1 text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-950/80 text-emerald-300 border border-emerald-500/40"
+                  title="CZUR Foot Pedal / Hand Button detected — step on pedal to capture"
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                  <span>Foot Pedal Ready</span>
                 </span>
               )}
             </div>
